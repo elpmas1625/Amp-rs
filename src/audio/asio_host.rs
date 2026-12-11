@@ -8,7 +8,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tracing::{info, warn};
 
-use crate::dsp::processor::{DspParams, Processor, ProcessorConfig, ProcessorSummary};
+use crate::dsp::processor::{Processor, ProcessorConfig, ProcessorSummary};
 use crate::state::{
     DSP_QUEUE_CAPACITY, DspAudioHandle, DspCommand, DspUiHandle, SharedState, create_dsp_queues,
 };
@@ -25,6 +25,9 @@ const AUDIO_RING_BUFFER_CAPACITY: usize = 4096;
 
 /// Pre-allocated mono scratch buffer capacity for block-based DSP inside the output callback.
 const OUTPUT_MONO_SCRATCH_CAPACITY: usize = 4096;
+
+/// Lock-free ring buffer capacity for streaming dry guitar input to the UI tuner.
+const TUNER_RING_BUFFER_CAPACITY: usize = 8192;
 
 /// Output backend selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -90,6 +93,7 @@ pub struct AsioHost {
     _input_stream: Stream,
     _output_stream: Stream,
     dsp_ui: DspUiHandle,
+    tuner_cons: HeapCons<f32>,
     pub info: ActiveStreamInfo,
 }
 
@@ -208,9 +212,11 @@ impl AsioHost {
             fallback
         };
 
-        // Pre-allocate fixed-size lock-free SPSC ring buffer before starting audio callbacks.
+        // Pre-allocate fixed-size lock-free SPSC ring buffers before starting audio callbacks.
         let rb = HeapRb::<f32>::new(AUDIO_RING_BUFFER_CAPACITY);
         let (producer, consumer) = rb.split();
+        let tuner_rb = HeapRb::<f32>::new(TUNER_RING_BUFFER_CAPACITY);
+        let (tuner_prod, tuner_cons) = tuner_rb.split();
 
         let input_stream = build_input_stream(
             &input_device,
@@ -218,6 +224,7 @@ impl AsioHost {
             in_format,
             selected_input_channel,
             producer,
+            tuner_prod,
             Arc::clone(&state),
         )?;
 
@@ -288,6 +295,7 @@ impl AsioHost {
             _input_stream: input_stream,
             _output_stream: output_stream,
             dsp_ui,
+            tuner_cons,
             info,
         })
     }
@@ -300,6 +308,11 @@ impl AsioHost {
     /// Drains and safely drops old DSP stages returned from the audio thread.
     pub fn drain_dsp_trash(&mut self) -> usize {
         self.dsp_ui.drain_trash()
+    }
+
+    /// Pops dry guitar input samples for the UI tuner without blocking the audio thread.
+    pub fn pop_tuner_samples(&mut self, dst: &mut [f32]) -> usize {
+        self.tuner_cons.pop_slice(dst)
     }
 }
 
@@ -360,23 +373,24 @@ fn build_input_stream(
     sample_format: SampleFormat,
     channel_index: usize,
     producer: HeapProd<f32>,
+    tuner_prod: HeapProd<f32>,
     state: Arc<SharedState>,
 ) -> Result<Stream> {
     match sample_format {
         SampleFormat::F32 => {
-            build_typed_input_stream::<f32>(device, config, channel_index, producer, state)
+            build_typed_input_stream::<f32>(device, config, channel_index, producer, tuner_prod, state)
         }
         SampleFormat::I16 => {
-            build_typed_input_stream::<i16>(device, config, channel_index, producer, state)
+            build_typed_input_stream::<i16>(device, config, channel_index, producer, tuner_prod, state)
         }
         SampleFormat::I32 => {
-            build_typed_input_stream::<i32>(device, config, channel_index, producer, state)
+            build_typed_input_stream::<i32>(device, config, channel_index, producer, tuner_prod, state)
         }
         SampleFormat::I24 => {
-            build_typed_input_stream::<I24>(device, config, channel_index, producer, state)
+            build_typed_input_stream::<I24>(device, config, channel_index, producer, tuner_prod, state)
         }
         SampleFormat::U16 => {
-            build_typed_input_stream::<u16>(device, config, channel_index, producer, state)
+            build_typed_input_stream::<u16>(device, config, channel_index, producer, tuner_prod, state)
         }
         other => Err(anyhow!("Unsupported ASIO input sample format: {other:?}")),
     }
@@ -387,6 +401,7 @@ fn build_typed_input_stream<T>(
     config: StreamConfig,
     channel_index: usize,
     mut producer: HeapProd<f32>,
+    mut tuner_prod: HeapProd<f32>,
     state: Arc<SharedState>,
 ) -> Result<Stream>
 where
@@ -401,6 +416,7 @@ where
             config,
             move |data: &[T], _info: &cpal::InputCallbackInfo| {
                 // Real-time audio callback: zero allocations, zero locks, zero I/O.
+                let tuner_on = state.tuner_enabled();
                 let mut ch1_peak: f32 = 0.0;
                 let mut ch2_peak: f32 = 0.0;
                 let mut selected_peak: f32 = 0.0;
@@ -416,6 +432,9 @@ where
                     selected_peak = selected_peak.max(sample.abs());
                     if producer.try_push(sample).is_err() {
                         state.record_overrun();
+                    }
+                    if tuner_on {
+                        let _ = tuner_prod.try_push(sample);
                     }
                 }
                 state.record_input_callback(ch1_peak, ch2_peak, selected_peak);
@@ -524,12 +543,7 @@ where
                     }
                 }
 
-                let params = DspParams {
-                    input_gain_db: state.input_gain_db(),
-                    output_volume_db: state.output_volume_db(),
-                    amp_bypass: state.amp_bypass(),
-                    ir_bypass: state.ir_bypass(),
-                };
+                let params = state.read_dsp_params();
 
                 let total_frames = data.len() / channels;
                 let mut out_peak: f32 = 0.0;
@@ -569,6 +583,7 @@ where
                     }
                 }
 
+                state.set_gate_gain(processor.gate_gain());
                 let elapsed_us = start.elapsed().as_micros() as u64;
                 state.record_output_callback(out_peak, elapsed_us, total_frames);
             },

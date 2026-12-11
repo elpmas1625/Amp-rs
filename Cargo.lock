@@ -189,6 +189,8 @@ dependencies = [
  "eframe",
  "rfd",
  "ringbuf",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
 ]

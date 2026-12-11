@@ -1,5 +1,6 @@
 mod audio;
 mod dsp;
+mod preset;
 mod state;
 mod ui;
 
@@ -19,6 +20,7 @@ use crate::audio::asio_host::{
     list_asio_devices, list_wasapi_output_devices,
 };
 use crate::dsp::processor::{DEFAULT_IR_PARTITION_SIZE, ProcessorConfig};
+use crate::preset::Preset;
 use crate::state::SharedState;
 use crate::ui::app::{AmpApp, GuiLaunchConfig};
 
@@ -37,6 +39,7 @@ struct CliArgs {
     bypass_ir: bool,
     ir_partition_size: usize,
     ir_normalize: bool,
+    preset_path: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<CliArgs> {
@@ -54,6 +57,7 @@ fn parse_args() -> Result<CliArgs> {
     let mut bypass_ir = false;
     let mut ir_partition_size = DEFAULT_IR_PARTITION_SIZE;
     let mut ir_normalize = false;
+    let mut preset_path = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -132,9 +136,15 @@ fn parse_args() -> Result<CliArgs> {
                 }
             }
             "--ir-normalize" => ir_normalize = true,
+            "--preset" | "-p" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--preset requires a path to a .json preset file"))?;
+                preset_path = Some(PathBuf::from(value));
+            }
             "--help" | "-h" => {
                 println!(
-                    "amp-rs (Phase 3: Windows GUI Guitar Amp Simulator — NAM + Cabinet IR)\n\n\
+                    "amp-rs (Phase 4: Windows GUI Guitar Amp Simulator — NAM + IR + FX + Tuner + Presets)\n\n\
                      USAGE:\n\
                      \x20 amp-rs [OPTIONS]\n\n\
                      MODE OPTIONS:\n\
@@ -145,7 +155,8 @@ fn parse_args() -> Result<CliArgs> {
                      \x20 -c, --channel <NUM>         1-based input channel number (default: 2 for AG03/AG06 Ch2)\n\
                      \x20 -w, --wasapi-out            Output via Windows default WASAPI device (e.g. INZONE H9)\n\
                      \x20 -o, --output-device <NAME>  Output via matching WASAPI device (implies --wasapi-out)\n\n\
-                     DSP / MODEL OPTIONS:\n\
+                     DSP / MODEL / PRESET OPTIONS:\n\
+                     \x20 -p, --preset <PATH>         Load a saved .json preset on startup\n\
                      \x20 -n, --nam <PATH>            Path to a .nam or .namb Neural Amp Modeler file\n\
                      \x20 -i, --ir <PATH>             Path to a mono .wav speaker cabinet IR file\n\
                      \x20 -g, --input-gain <DB>       Input gain in dB (default: 0.0, range: -48..+48)\n\
@@ -179,6 +190,7 @@ fn parse_args() -> Result<CliArgs> {
         bypass_ir,
         ir_partition_size,
         ir_normalize,
+        preset_path,
     })
 }
 
@@ -338,6 +350,17 @@ fn main() -> Result<()> {
         return run_cli_mode(cli);
     }
 
+    let (initial_preset, initial_preset_name) = if let Some(ref path) = cli.preset_path {
+        let preset = Preset::load_from_file(path)?;
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        (Some(preset), Some(name))
+    } else {
+        (None, None)
+    };
+
     let launch = GuiLaunchConfig {
         asio: AsioConfig {
             device_hint: cli.device_hint,
@@ -355,13 +378,15 @@ fn main() -> Result<()> {
         output_volume_db: cli.output_volume_db,
         amp_bypass: cli.bypass_amp,
         ir_bypass: cli.bypass_ir,
+        initial_preset,
+        initial_preset_name,
     };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Amp-rs — Guitar Amp Simulator")
-            .with_inner_size([680.0, 560.0])
-            .with_min_inner_size([560.0, 440.0]),
+            .with_inner_size([740.0, 820.0])
+            .with_min_inner_size([600.0, 520.0]),
         ..Default::default()
     };
 

@@ -12,6 +12,10 @@ use ringbuf::HeapProd;
 use ringbuf::traits::Producer;
 use tracing::{info, warn};
 
+use crate::dsp::effects::{
+    DelayEffect, DelayParams, EqParams, NoiseGate, NoiseGateParams, ReverbEffect, ReverbParams,
+    ToneStackEq,
+};
 use crate::state::{DspCommand, DspTrash};
 
 /// Default UPOLS partition size for cabinet IR convolution (64 samples = 1.33 ms @ 48 kHz).
@@ -50,23 +54,16 @@ impl Default for ProcessorConfig {
 }
 
 /// Real-time parameters read on each audio block.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct DspParams {
     pub input_gain_db: f32,
     pub output_volume_db: f32,
     pub amp_bypass: bool,
     pub ir_bypass: bool,
-}
-
-impl Default for DspParams {
-    fn default() -> Self {
-        Self {
-            input_gain_db: 0.0,
-            output_volume_db: 0.0,
-            amp_bypass: false,
-            ir_bypass: false,
-        }
-    }
+    pub gate: NoiseGateParams,
+    pub eq: EqParams,
+    pub delay: DelayParams,
+    pub reverb: ReverbParams,
 }
 
 /// Human-readable metadata for a loaded NAM model.
@@ -257,14 +254,18 @@ pub fn build_cab_stage(
 /// Audio-thread DSP processing pipeline.
 ///
 /// Signal chain:
-/// `Input Gain -> NAM Inference (with optional resampling) -> Cabinet IR -> Output Volume -> Safety Limiter`
+/// `Input Gain -> Noise Gate -> NAM Inference -> 3-Band EQ -> Cabinet IR -> Delay -> Reverb -> Output Volume -> Safety Limiter`
 ///
 /// All buffers and models are allocated off the audio thread in [`Processor::build`]
 /// or hot-swapped via [`Processor::apply_command`].
 /// [`Processor::process_block`] performs zero heap allocations and zero locks.
 pub struct Processor {
+    gate: NoiseGate,
     nam: Option<Box<NamStage>>,
+    eq: ToneStackEq,
     cab: Option<Box<CabStage>>,
+    delay: DelayEffect,
+    reverb: ReverbEffect,
     work_buf: Vec<f32>,
     summary: ProcessorSummary,
     swap_fade_remaining: usize,
@@ -277,11 +278,16 @@ impl Default for Processor {
 }
 
 impl Processor {
-    /// Creates a clean passthrough processor with no NAM model and no cabinet IR.
+    /// Creates a clean passthrough processor with no NAM model and no cabinet IR (48 kHz default).
     pub fn new_passthrough() -> Self {
+        let sr = 48_000;
         Self {
+            gate: NoiseGate::new(sr),
             nam: None,
+            eq: ToneStackEq::new(sr),
             cab: None,
+            delay: DelayEffect::new(sr),
+            reverb: ReverbEffect::new(sr),
             work_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
             summary: ProcessorSummary::default(),
             swap_fade_remaining: 0,
@@ -314,8 +320,12 @@ impl Processor {
         };
 
         Ok(Self {
+            gate: NoiseGate::new(host_sample_rate),
             nam,
+            eq: ToneStackEq::new(host_sample_rate),
             cab,
+            delay: DelayEffect::new(host_sample_rate),
+            reverb: ReverbEffect::new(host_sample_rate),
             work_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
             summary,
             swap_fade_remaining: 0,
@@ -325,13 +335,18 @@ impl Processor {
     /// Creates a processor with an in-memory cabinet IR (useful for unit tests and synthetic setups).
     #[cfg(test)]
     fn with_ir_samples(ir_samples: &[f32], partition_size: usize) -> Result<Self> {
+        let sr = 48_000;
         let conv = ConvEngine::new(ir_samples, partition_size)
             .map_err(|code| anyhow!("ConvEngine init failed: {code:?}"))?;
         let adapter = CabSimAdapter::new(Box::new(conv))
             .map_err(|code| anyhow!("CabSimAdapter init failed: {code:?}"))?;
         Ok(Self {
+            gate: NoiseGate::new(sr),
             nam: None,
+            eq: ToneStackEq::new(sr),
             cab: Some(Box::new(CabStage { adapter })),
+            delay: DelayEffect::new(sr),
+            reverb: ReverbEffect::new(sr),
             work_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
             summary: ProcessorSummary::default(),
             swap_fade_remaining: 0,
@@ -340,6 +355,12 @@ impl Processor {
 
     pub fn summary(&self) -> &ProcessorSummary {
         &self.summary
+    }
+
+    /// Returns the current noise gate gain (`0.0` = closed, `1.0` = open) for UI LED display.
+    #[inline]
+    pub fn gate_gain(&self) -> f32 {
+        self.gate.current_gain()
     }
 
     /// Applies a lock-free hot-swap command on the audio thread.
@@ -383,6 +404,9 @@ impl Processor {
                 *s = v * input_gain;
             }
 
+            // Stage 1b: Pre-Amp Noise Gate
+            self.gate.process_block(chunk, params.gate);
+
             // Stage 2: NAM Neural Amp Inference
             if !params.amp_bypass
                 && let Some(ref mut nam) = self.nam
@@ -423,12 +447,19 @@ impl Processor {
                 }
             }
 
+            // Stage 2b: 3-Band Tone Stack EQ (Bass / Mid / Treble)
+            self.eq.process_block(chunk, params.eq);
+
             // Stage 3: Cabinet IR Convolution (UPOLS, in-place)
             if !params.ir_bypass
                 && let Some(ref mut cab) = self.cab
             {
                 cab.adapter.process_block(chunk, None);
             }
+
+            // Stage 3b: Post-Cabinet Spatial Effects (Delay -> Reverb)
+            self.delay.process_block(chunk, params.delay);
+            self.reverb.process_block(chunk, params.reverb);
 
             // Stage 4: Output Volume + Optional Swap Fade-In + Mandatory Safety Limiter
             for s in chunk.iter_mut() {
@@ -518,9 +549,7 @@ mod tests {
         let mut buf = [0.25_f32, -0.5, f32::NAN, 2.0];
         let params = DspParams {
             input_gain_db: 6.0206, // ~2x
-            output_volume_db: 0.0,
-            amp_bypass: false,
-            ir_bypass: false,
+            ..DspParams::default()
         };
         proc.process_block(&mut buf, &params);
         assert!((buf[0] - 0.5).abs() < 1e-3);

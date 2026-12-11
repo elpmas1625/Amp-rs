@@ -4,7 +4,8 @@ use atomic_float::AtomicF32;
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
-use crate::dsp::processor::{CabStage, NamStage};
+use crate::dsp::effects::{DelayParams, EqParams, MAX_DELAY_MS, NoiseGateParams, ReverbParams};
+use crate::dsp::processor::{CabStage, DspParams, NamStage};
 
 /// Default capacity of the lock-free model swap command and trash ring buffers.
 pub const DSP_QUEUE_CAPACITY: usize = 32;
@@ -95,6 +96,28 @@ pub struct SharedState {
     /// When true, bypasses the cabinet IR convolution.
     ir_bypass: AtomicBool,
 
+    // --- Phase 4 Effects & Tuner parameters ---
+    gate_enabled: AtomicBool,
+    gate_threshold_db: AtomicF32,
+    gate_gain: AtomicF32,
+
+    eq_enabled: AtomicBool,
+    eq_bass_db: AtomicF32,
+    eq_mid_db: AtomicF32,
+    eq_treble_db: AtomicF32,
+
+    delay_enabled: AtomicBool,
+    delay_time_ms: AtomicF32,
+    delay_feedback: AtomicF32,
+    delay_mix: AtomicF32,
+
+    reverb_enabled: AtomicBool,
+    reverb_room_size: AtomicF32,
+    reverb_damping: AtomicF32,
+    reverb_mix: AtomicF32,
+
+    tuner_enabled: AtomicBool,
+
     // --- Audio stream counters & meters (written by audio thread, read by UI/monitor) ---
     /// Number of input callbacks executed.
     pub input_callbacks: AtomicU64,
@@ -138,6 +161,22 @@ impl SharedState {
             output_volume_db: AtomicF32::new(0.0),
             amp_bypass: AtomicBool::new(false),
             ir_bypass: AtomicBool::new(false),
+            gate_enabled: AtomicBool::new(false),
+            gate_threshold_db: AtomicF32::new(-50.0),
+            gate_gain: AtomicF32::new(1.0),
+            eq_enabled: AtomicBool::new(false),
+            eq_bass_db: AtomicF32::new(0.0),
+            eq_mid_db: AtomicF32::new(0.0),
+            eq_treble_db: AtomicF32::new(0.0),
+            delay_enabled: AtomicBool::new(false),
+            delay_time_ms: AtomicF32::new(350.0),
+            delay_feedback: AtomicF32::new(0.35),
+            delay_mix: AtomicF32::new(0.25),
+            reverb_enabled: AtomicBool::new(false),
+            reverb_room_size: AtomicF32::new(0.5),
+            reverb_damping: AtomicF32::new(0.5),
+            reverb_mix: AtomicF32::new(0.2),
+            tuner_enabled: AtomicBool::new(false),
             input_callbacks: AtomicU64::new(0),
             output_callbacks: AtomicU64::new(0),
             ch1_peak: AtomicF32::new(0.0),
@@ -195,6 +234,142 @@ impl SharedState {
     #[inline]
     pub fn set_ir_bypass(&self, bypass: bool) {
         self.ir_bypass.store(bypass, Ordering::Relaxed);
+    }
+
+    // --- Noise Gate ---
+    #[inline]
+    pub fn set_gate_enabled(&self, enabled: bool) {
+        self.gate_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_gate_threshold_db(&self, db: f32) {
+        self.gate_threshold_db
+            .store(db.clamp(-80.0, -6.0), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn gate_gain(&self) -> f32 {
+        self.gate_gain.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_gate_gain(&self, gain: f32) {
+        self.gate_gain.store(gain.clamp(0.0, 1.0), Ordering::Relaxed);
+    }
+
+    // --- 3-Band EQ ---
+    #[inline]
+    pub fn set_eq_enabled(&self, enabled: bool) {
+        self.eq_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_eq_bass_db(&self, db: f32) {
+        self.eq_bass_db
+            .store(db.clamp(-12.0, 12.0), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_eq_mid_db(&self, db: f32) {
+        self.eq_mid_db
+            .store(db.clamp(-12.0, 12.0), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_eq_treble_db(&self, db: f32) {
+        self.eq_treble_db
+            .store(db.clamp(-12.0, 12.0), Ordering::Relaxed);
+    }
+
+    // --- Delay ---
+    #[inline]
+    pub fn set_delay_enabled(&self, enabled: bool) {
+        self.delay_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_delay_time_ms(&self, ms: f32) {
+        self.delay_time_ms
+            .store(ms.clamp(20.0, MAX_DELAY_MS), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_delay_feedback(&self, feedback: f32) {
+        self.delay_feedback
+            .store(feedback.clamp(0.0, 0.85), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_delay_mix(&self, mix: f32) {
+        self.delay_mix.store(mix.clamp(0.0, 1.0), Ordering::Relaxed);
+    }
+
+    // --- Reverb ---
+    #[inline]
+    pub fn set_reverb_enabled(&self, enabled: bool) {
+        self.reverb_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_reverb_room_size(&self, size: f32) {
+        self.reverb_room_size
+            .store(size.clamp(0.0, 1.0), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_reverb_damping(&self, damping: f32) {
+        self.reverb_damping
+            .store(damping.clamp(0.0, 1.0), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_reverb_mix(&self, mix: f32) {
+        self.reverb_mix.store(mix.clamp(0.0, 1.0), Ordering::Relaxed);
+    }
+
+    // --- Tuner ---
+    #[inline]
+    pub fn tuner_enabled(&self) -> bool {
+        self.tuner_enabled.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_tuner_enabled(&self, enabled: bool) {
+        self.tuner_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Reads a consistent snapshot of all real-time DSP parameters for one audio block.
+    #[inline]
+    pub fn read_dsp_params(&self) -> DspParams {
+        DspParams {
+            input_gain_db: self.input_gain_db(),
+            output_volume_db: self.output_volume_db(),
+            amp_bypass: self.amp_bypass(),
+            ir_bypass: self.ir_bypass(),
+            gate: NoiseGateParams {
+                enabled: self.gate_enabled.load(Ordering::Relaxed),
+                threshold_db: self.gate_threshold_db.load(Ordering::Relaxed),
+            },
+            eq: EqParams {
+                enabled: self.eq_enabled.load(Ordering::Relaxed),
+                bass_db: self.eq_bass_db.load(Ordering::Relaxed),
+                mid_db: self.eq_mid_db.load(Ordering::Relaxed),
+                treble_db: self.eq_treble_db.load(Ordering::Relaxed),
+            },
+            delay: DelayParams {
+                enabled: self.delay_enabled.load(Ordering::Relaxed),
+                time_ms: self.delay_time_ms.load(Ordering::Relaxed),
+                feedback: self.delay_feedback.load(Ordering::Relaxed),
+                mix: self.delay_mix.load(Ordering::Relaxed),
+            },
+            reverb: ReverbParams {
+                enabled: self.reverb_enabled.load(Ordering::Relaxed),
+                room_size: self.reverb_room_size.load(Ordering::Relaxed),
+                damping: self.reverb_damping.load(Ordering::Relaxed),
+                mix: self.reverb_mix.load(Ordering::Relaxed),
+            },
+        }
     }
 
     #[inline]

@@ -9,6 +9,12 @@ Windows 環境（YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 等の ASIO オーディ
 - **Low-Latency Audio I/O**: ASIO 入力（AG03 / AG06 シリーズ Ch2 Hi-Z 抽出、多チャンネル ASIO デバイスも動的チャンネル選択対応）→ ASIO 出力、または無線ヘッドセット（Sony INZONE H9 等）向けの **ASIO 入力 → WASAPI 出力** ハイブリッドモードに対応。
 - **Neural Amp Modeler (`.nam` / `.namb`)**: `NeuralAmpModeler-rs` によるリアルタイム推論（サンプルレート不一致時の自動リサンプリング対応）。
 - **Cabinet IR Convolution (`.wav`)**: UPOLS 方式による低遅延キャビネット IR 畳み込み。
+- **Built-in Guitar Effects (Zero-Allocation Pure Rust DSP)**:
+  - **Noise Gate（アンプ前段）**: ヒステリシス・ホールド付きのゲートでハイゲイン時のノイズをカット（`OPEN` / `GATED` ステータス表示）。
+  - **3-Band Tone Stack EQ（アンプ後段）**: `f64` Biquad による Bass (120 Hz) / Mid (800 Hz) / Treble (3.2 kHz) の 3 バンド EQ。
+  - **Spatial Effects（キャビネット後段）**: フィードバック LPF 付きディレイ & Freeverb リバーブ。
+- **Chromatic Tuner**: 生ギター入力をロックフリーリングバッファ経由で UI スレッドへ送り、YIN ピッチ検出（放物線補間付き）＋セント針メーターでリアルタイム表示。
+- **Preset Save / Load (`.json`)**: `.nam` / `.wav` パスと全エフェクト・ゲイン設定を JSON ファイルで保存・復元（起動時 `--preset` オプション対応）。
 - **Lock-Free Real-Time Safe Architecture**:
   - オーディオコールバック内でのヒープ確保・解放・ロックを排除。
   - 演奏中でも音切れ・ポップノイズを抑えて `.nam` / `.wav` をホットスワップ可能（SPSC コマンド/トラッシュキュー＋64-sample フェードイン）。
@@ -16,6 +22,8 @@ Windows 環境（YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 等の ASIO オーディ
 - **Native Windows GUI (`eframe` / `egui`)**:
   - `.nam` / `.wav` ファイル選択ダイアログ＆メタデータ表示
   - Input Gain / Output Volume スライダー、Amp / IR 個別バイパス
+  - Noise Gate / 3-Band EQ / Delay / Reverb パラメータ操作＆ON/OFF 切替
+  - 折りたたみ式クロマチックチューナー & プリセット Save / Load ボタン
   - リアルタイム入出力レベルメーター（ピークホールド・CLIP / LIMIT 警告付き）
   - サンプルレート・バッファサイズ・DSP 処理時間（μs / CPU%）・Xruns のリアルタイム監視
   - GUI からの ASIO / WASAPI デバイス切替
@@ -30,9 +38,12 @@ Windows 環境（YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 等の ASIO オーディ
 
 # Hybrid mode: ASIO input -> WASAPI output (e.g. wireless headset) with initial model & IR
 .\amp-rs.exe --output-device "INZONE" --nam "path\to\model.nam" --ir "path\to\cab.wav"
+
+# Launch directly with a saved JSON preset
+.\amp-rs.exe --preset "path\to\my_tone.json"
 ```
 
-起動後も画面上部の **Audio I/O ▼** パネルや **Load .nam...** / **Load IR (.wav)...** ボタンからデバイス・モデル・IR をリアルタイムに切り替えられます。
+起動後も画面上部の **Audio I/O ▼** / **Tuner** / **Load Preset** / **Save Preset** や **Load .nam...** / **Load IR (.wav)...** ボタンからデバイス・モデル・IR・エフェクトをリアルタイムに切り替えられます。
 
 ### Useful CLI Options
 
@@ -43,6 +54,7 @@ Windows 環境（YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 等の ASIO オーディ
 | `-c, --channel <NUM>` | 入力チャンネル番号（1始まり、既定: `2` = AG03 / AG06 Ch2） |
 | `-w, --wasapi-out` | Windows 既定の WASAPI デバイスへ出力 |
 | `-o, --output-device <NAME>` | 指定した WASAPI デバイスへ出力（`--wasapi-out` を自動有効化） |
+| `-p, --preset <PATH>` | 起動時に読み込むプリセットファイル（`.json`） |
 | `-n, --nam <PATH>` | 起動時に読み込む `.nam` / `.namb` モデル |
 | `-i, --ir <PATH>` | 起動時に読み込むキャビネット IR（`.wav`） |
 | `-g, --input-gain <DB>` | 初期 Input Gain (dB) |

@@ -10,10 +10,13 @@ use tracing::{error, info, warn};
 use crate::audio::asio_host::{
     AsioConfig, AsioHost, OutputMode, list_asio_devices, list_wasapi_output_devices,
 };
+use crate::dsp::effects::{DelayParams, EqParams, NoiseGateParams, ReverbParams};
 use crate::dsp::processor::{
     CabIrSummary, CabStage, NamModelSummary, NamStage, ProcessorConfig, build_cab_stage,
     build_nam_stage,
 };
+use crate::dsp::tuner::{GuitarTuner, TunerReading};
+use crate::preset::{PRESET_FORMAT_VERSION, Preset};
 use crate::state::{DspCommand, SharedState};
 
 /// Initial configuration passed from CLI arguments into the GUI application.
@@ -25,6 +28,8 @@ pub struct GuiLaunchConfig {
     pub output_volume_db: f32,
     pub amp_bypass: bool,
     pub ir_bypass: bool,
+    pub initial_preset: Option<Preset>,
+    pub initial_preset_name: Option<String>,
 }
 
 /// Result sent back from the background asset-loader thread to the UI thread.
@@ -144,6 +149,24 @@ pub struct AmpApp {
     amp_bypass: bool,
     ir_bypass: bool,
 
+    // Phase 4 Effects state
+    gate: NoiseGateParams,
+    eq: EqParams,
+    delay: DelayParams,
+    reverb: ReverbParams,
+
+    // Phase 4 Tuner state
+    show_tuner: bool,
+    tuner: GuitarTuner,
+    tuner_scratch: Vec<f32>,
+    tuner_reading: Option<TunerReading>,
+    last_tuner_detect: Instant,
+    last_tuner_reading_time: Option<Instant>,
+
+    // Phase 4 Preset state
+    active_preset_name: Option<String>,
+    preset_status: Option<String>,
+
     // Active model / IR metadata & async loading state
     nam_summary: Option<NamModelSummary>,
     cab_summary: Option<CabIrSummary>,
@@ -166,10 +189,81 @@ impl AmpApp {
         configure_visuals_and_fonts(&cc.egui_ctx);
 
         let state = Arc::new(SharedState::new());
-        state.set_input_gain_db(launch.input_gain_db);
-        state.set_output_volume_db(launch.output_volume_db);
-        state.set_amp_bypass(launch.amp_bypass);
-        state.set_ir_bypass(launch.ir_bypass);
+
+        let (
+            input_gain_db,
+            output_volume_db,
+            amp_bypass,
+            ir_bypass,
+            gate,
+            eq,
+            delay,
+            reverb,
+            mut dsp_config,
+        ) = if let Some(ref preset) = launch.initial_preset {
+            let mut dsp = launch.dsp.clone();
+            if dsp.nam_path.is_none() {
+                dsp.nam_path = preset.nam_path.clone();
+            }
+            if dsp.ir_path.is_none() {
+                dsp.ir_path = preset.ir_path.clone();
+            }
+            (
+                preset.input_gain_db,
+                preset.output_volume_db,
+                preset.amp_bypass,
+                preset.ir_bypass,
+                NoiseGateParams {
+                    enabled: preset.gate_enabled,
+                    threshold_db: preset.gate_threshold_db,
+                },
+                EqParams {
+                    enabled: preset.eq_enabled,
+                    bass_db: preset.eq_bass_db,
+                    mid_db: preset.eq_mid_db,
+                    treble_db: preset.eq_treble_db,
+                },
+                DelayParams {
+                    enabled: preset.delay_enabled,
+                    time_ms: preset.delay_time_ms,
+                    feedback: preset.delay_feedback,
+                    mix: preset.delay_mix,
+                },
+                ReverbParams {
+                    enabled: preset.reverb_enabled,
+                    room_size: preset.reverb_room_size,
+                    damping: preset.reverb_damping,
+                    mix: preset.reverb_mix,
+                },
+                dsp,
+            )
+        } else {
+            (
+                launch.input_gain_db,
+                launch.output_volume_db,
+                launch.amp_bypass,
+                launch.ir_bypass,
+                NoiseGateParams::default(),
+                EqParams::default(),
+                DelayParams::default(),
+                ReverbParams::default(),
+                launch.dsp,
+            )
+        };
+
+        // Ensure paths that no longer exist on disk don't prevent startup.
+        if let Some(ref p) = dsp_config.nam_path
+            && !p.exists()
+        {
+            warn!(path = %p.display(), "Initial NAM path does not exist; skipping");
+            dsp_config.nam_path = None;
+        }
+        if let Some(ref p) = dsp_config.ir_path
+            && !p.exists()
+        {
+            warn!(path = %p.display(), "Initial IR path does not exist; skipping");
+            dsp_config.ir_path = None;
+        }
 
         let asio_devices = list_asio_devices().unwrap_or_default();
         let wasapi_devices = list_wasapi_output_devices().unwrap_or_default();
@@ -180,15 +274,27 @@ impl AmpApp {
             state,
             host: None,
             asio_config: launch.asio,
-            dsp_config: launch.dsp,
+            dsp_config,
             asio_devices,
             wasapi_devices,
             audio_error: None,
             show_io_settings: false,
-            input_gain_db: launch.input_gain_db,
-            output_volume_db: launch.output_volume_db,
-            amp_bypass: launch.amp_bypass,
-            ir_bypass: launch.ir_bypass,
+            input_gain_db,
+            output_volume_db,
+            amp_bypass,
+            ir_bypass,
+            gate,
+            eq,
+            delay,
+            reverb,
+            show_tuner: false,
+            tuner: GuitarTuner::new(),
+            tuner_scratch: vec![0.0_f32; 2048],
+            tuner_reading: None,
+            last_tuner_detect: now,
+            last_tuner_reading_time: None,
+            active_preset_name: launch.initial_preset_name,
+            preset_status: None,
             nam_summary: None,
             cab_summary: None,
             loading_nam: false,
@@ -203,8 +309,180 @@ impl AmpApp {
             last_telemetry_flush: now,
         };
 
+        app.sync_all_params_to_state();
         app.start_audio_engine();
         app
+    }
+
+    fn sync_all_params_to_state(&self) {
+        self.state.set_input_gain_db(self.input_gain_db);
+        self.state.set_output_volume_db(self.output_volume_db);
+        self.state.set_amp_bypass(self.amp_bypass);
+        self.state.set_ir_bypass(self.ir_bypass);
+
+        self.state.set_gate_enabled(self.gate.enabled);
+        self.state.set_gate_threshold_db(self.gate.threshold_db);
+
+        self.state.set_eq_enabled(self.eq.enabled);
+        self.state.set_eq_bass_db(self.eq.bass_db);
+        self.state.set_eq_mid_db(self.eq.mid_db);
+        self.state.set_eq_treble_db(self.eq.treble_db);
+
+        self.state.set_delay_enabled(self.delay.enabled);
+        self.state.set_delay_time_ms(self.delay.time_ms);
+        self.state.set_delay_feedback(self.delay.feedback);
+        self.state.set_delay_mix(self.delay.mix);
+
+        self.state.set_reverb_enabled(self.reverb.enabled);
+        self.state.set_reverb_room_size(self.reverb.room_size);
+        self.state.set_reverb_damping(self.reverb.damping);
+        self.state.set_reverb_mix(self.reverb.mix);
+
+        self.state.set_tuner_enabled(self.show_tuner);
+    }
+
+    fn build_current_preset(&self) -> Preset {
+        Preset {
+            version: PRESET_FORMAT_VERSION,
+            nam_path: self.dsp_config.nam_path.clone(),
+            ir_path: self.dsp_config.ir_path.clone(),
+            input_gain_db: self.input_gain_db,
+            output_volume_db: self.output_volume_db,
+            amp_bypass: self.amp_bypass,
+            ir_bypass: self.ir_bypass,
+            gate_enabled: self.gate.enabled,
+            gate_threshold_db: self.gate.threshold_db,
+            eq_enabled: self.eq.enabled,
+            eq_bass_db: self.eq.bass_db,
+            eq_mid_db: self.eq.mid_db,
+            eq_treble_db: self.eq.treble_db,
+            delay_enabled: self.delay.enabled,
+            delay_time_ms: self.delay.time_ms,
+            delay_feedback: self.delay.feedback,
+            delay_mix: self.delay.mix,
+            reverb_enabled: self.reverb.enabled,
+            reverb_room_size: self.reverb.room_size,
+            reverb_damping: self.reverb.damping,
+            reverb_mix: self.reverb.mix,
+        }
+    }
+
+    fn initial_preset_dir() -> Option<PathBuf> {
+        let candidate = PathBuf::from("presets");
+        if candidate.is_dir() {
+            std::fs::canonicalize(candidate).ok()
+        } else {
+            std::env::current_dir().ok()
+        }
+    }
+
+    fn save_preset_dialog(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save Amp-rs Preset")
+            .add_filter("Amp-rs Preset (JSON)", &["json"])
+            .set_file_name("my_tone.json");
+        if let Some(dir) = Self::initial_preset_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+
+        let preset = self.build_current_preset();
+        match preset.save_to_file(&path) {
+            Ok(()) => {
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.active_preset_name = Some(name.clone());
+                self.preset_status = Some(format!("Saved preset '{name}'"));
+                self.load_error = None;
+                info!(path = %path.display(), "Preset saved");
+            }
+            Err(err) => {
+                error!(error = %err, "Failed to save preset");
+                self.load_error = Some(format!("Preset save failed: {err:#}"));
+            }
+        }
+    }
+
+    fn load_preset_dialog(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Load Amp-rs Preset")
+            .add_filter("Amp-rs Preset (JSON)", &["json"]);
+        if let Some(dir) = Self::initial_preset_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.pick_file() else {
+            return;
+        };
+
+        match Preset::load_from_file(&path) {
+            Ok(preset) => {
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.apply_preset(preset, Some(name.clone()));
+                self.preset_status = Some(format!("Loaded preset '{name}'"));
+                info!(path = %path.display(), "Preset loaded");
+            }
+            Err(err) => {
+                error!(error = %err, "Failed to load preset");
+                self.load_error = Some(format!("Preset load failed: {err:#}"));
+            }
+        }
+    }
+
+    fn apply_preset(&mut self, preset: Preset, preset_name: Option<String>) {
+        self.input_gain_db = preset.input_gain_db;
+        self.output_volume_db = preset.output_volume_db;
+        self.amp_bypass = preset.amp_bypass;
+        self.ir_bypass = preset.ir_bypass;
+
+        self.gate = NoiseGateParams {
+            enabled: preset.gate_enabled,
+            threshold_db: preset.gate_threshold_db,
+        };
+        self.eq = EqParams {
+            enabled: preset.eq_enabled,
+            bass_db: preset.eq_bass_db,
+            mid_db: preset.eq_mid_db,
+            treble_db: preset.eq_treble_db,
+        };
+        self.delay = DelayParams {
+            enabled: preset.delay_enabled,
+            time_ms: preset.delay_time_ms,
+            feedback: preset.delay_feedback,
+            mix: preset.delay_mix,
+        };
+        self.reverb = ReverbParams {
+            enabled: preset.reverb_enabled,
+            room_size: preset.reverb_room_size,
+            damping: preset.reverb_damping,
+            mix: preset.reverb_mix,
+        };
+
+        self.active_preset_name = preset_name;
+        self.load_error = None;
+        self.sync_all_params_to_state();
+
+        // Hot-swap NAM model if changed
+        if preset.nam_path != self.dsp_config.nam_path {
+            match preset.nam_path {
+                Some(path) => self.spawn_load_nam(path),
+                None => self.clear_nam(),
+            }
+        }
+
+        // Hot-swap Cabinet IR if changed
+        if preset.ir_path != self.dsp_config.ir_path {
+            match preset.ir_path {
+                Some(path) => self.spawn_load_cab(path),
+                None => self.clear_cab(),
+            }
+        }
     }
 
     fn refresh_device_lists(&mut self) {
@@ -279,6 +557,10 @@ impl AmpApp {
             return;
         };
 
+        self.spawn_load_nam(path);
+    }
+
+    fn spawn_load_nam(&mut self, path: PathBuf) {
         self.loading_nam = true;
         self.load_error = None;
 
@@ -325,6 +607,10 @@ impl AmpApp {
             return;
         };
 
+        self.spawn_load_cab(path);
+    }
+
+    fn spawn_load_cab(&mut self, path: PathBuf) {
         self.loading_cab = true;
         self.load_error = None;
 
@@ -458,12 +744,52 @@ impl AmpApp {
         }
     }
 
+    fn update_tuner(&mut self) {
+        if !self.show_tuner {
+            return;
+        }
+        let now = Instant::now();
+        let sr = self
+            .host
+            .as_ref()
+            .map(|h| h.info.input_sample_rate)
+            .unwrap_or(48_000);
+
+        if let Some(ref mut host) = self.host {
+            loop {
+                let n = host.pop_tuner_samples(&mut self.tuner_scratch);
+                if n == 0 {
+                    break;
+                }
+                self.tuner.push_samples(&self.tuner_scratch[..n]);
+            }
+        }
+
+        if now.duration_since(self.last_tuner_detect) >= Duration::from_millis(45) {
+            self.last_tuner_detect = now;
+            if let Some(reading) = self.tuner.detect(sr) {
+                self.tuner_reading = Some(reading);
+                self.last_tuner_reading_time = Some(now);
+            } else if self
+                .last_tuner_reading_time
+                .is_some_and(|t| now.duration_since(t) > Duration::from_millis(800))
+            {
+                self.tuner_reading = None;
+            }
+        }
+    }
+
     fn render_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Amp-rs").strong().size(20.0));
+            let subtitle = if let Some(ref name) = self.active_preset_name {
+                format!("Preset: {name}")
+            } else {
+                "NAM · Cab IR · FX · Tuner".to_string()
+            };
             ui.label(
-                RichText::new("Neural Amp Modeler + Cabinet IR")
-                    .color(Color32::from_gray(150))
+                RichText::new(subtitle)
+                    .color(Color32::from_gray(155))
                     .size(12.0),
             );
 
@@ -480,6 +806,36 @@ impl AmpApp {
                     }
                 }
 
+                let tuner_btn = egui::Button::new(
+                    RichText::new(if self.show_tuner { "Tuner ON" } else { "Tuner" }).color(
+                        if self.show_tuner {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_gray(220)
+                        },
+                    ),
+                )
+                .fill(if self.show_tuner {
+                    Color32::from_rgb(45, 110, 175)
+                } else {
+                    ui.visuals().widgets.inactive.weak_bg_fill
+                });
+                if ui.add(tuner_btn).clicked() {
+                    self.show_tuner = !self.show_tuner;
+                    self.state.set_tuner_enabled(self.show_tuner);
+                    if !self.show_tuner {
+                        self.tuner.clear();
+                        self.tuner_reading = None;
+                    }
+                }
+
+                if ui.button("Save Preset").clicked() {
+                    self.save_preset_dialog();
+                }
+                if ui.button("Load Preset").clicked() {
+                    self.load_preset_dialog();
+                }
+
                 if self.host.is_some() {
                     if ui.button("Stop").clicked() {
                         self.stop_audio_engine();
@@ -493,6 +849,139 @@ impl AmpApp {
                 }
             });
         });
+
+        if let Some(ref msg) = self.preset_status {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(msg)
+                    .size(11.5)
+                    .color(Color32::from_rgb(120, 200, 150)),
+            );
+        }
+    }
+
+    fn render_tuner_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show_tuner {
+            return;
+        }
+
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(22, 26, 34))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("CHROMATIC TUNER (A4 = 440 Hz)").strong().size(13.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("E2 · A2 · D3 · G3 · B3 · E4")
+                                .size(11.0)
+                                .color(Color32::from_gray(140))
+                                .monospace(),
+                        );
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                let (note_str, hz_str, cents_val, in_tune) = match self.tuner_reading {
+                    Some(r) => (
+                        format!("{}{}", r.note_name, r.octave),
+                        format!("{:.1} Hz", r.frequency_hz),
+                        Some(r.cents),
+                        r.cents.abs() <= 3.5,
+                    ),
+                    None => ("--".to_string(), "Play a single string...".to_string(), None, false),
+                };
+
+                ui.horizontal(|ui| {
+                    let note_color = if in_tune {
+                        Color32::from_rgb(80, 230, 125)
+                    } else if cents_val.is_some() {
+                        Color32::from_rgb(245, 205, 95)
+                    } else {
+                        Color32::from_gray(110)
+                    };
+
+                    ui.add_sized(
+                        [76.0, 40.0],
+                        egui::Label::new(RichText::new(note_str).strong().size(30.0).color(note_color)),
+                    );
+
+                    ui.vertical(|ui| {
+                        // Visual cents bar (-50 .. 0 .. +50)
+                        let bar_w = (ui.available_width() - 95.0).max(140.0);
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(bar_w, 22.0), Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(rect, 4.0, Color32::from_rgb(14, 16, 20));
+                        p.rect_stroke(
+                            rect,
+                            4.0,
+                            Stroke::new(1.0_f32, Color32::from_rgb(52, 58, 70)),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        let center_x = rect.center().x;
+                        // Green center in-tune target band (±3.5 cents)
+                        let band_half = (3.5 / 50.0) * (rect.width() * 0.5);
+                        let target_rect = egui::Rect::from_min_max(
+                            egui::pos2(center_x - band_half, rect.min.y + 2.0),
+                            egui::pos2(center_x + band_half, rect.max.y - 2.0),
+                        );
+                        p.rect_filled(target_rect, 1.0, Color32::from_rgba_unmultiplied(50, 170, 90, 55));
+
+                        // Center tick
+                        p.line_segment(
+                            [
+                                egui::pos2(center_x, rect.min.y + 2.0),
+                                egui::pos2(center_x, rect.max.y - 2.0),
+                            ],
+                            Stroke::new(1.5_f32, Color32::from_gray(130)),
+                        );
+
+                        // Moving needle
+                        if let Some(cents) = cents_val {
+                            let norm = (cents / 50.0).clamp(-1.0, 1.0);
+                            let needle_x = center_x + norm * (rect.width() * 0.5 - 4.0);
+                            let needle_color = if in_tune {
+                                Color32::from_rgb(80, 235, 130)
+                            } else if cents.abs() <= 15.0 {
+                                Color32::from_rgb(245, 200, 75)
+                            } else {
+                                Color32::from_rgb(240, 85, 85)
+                            };
+                            p.line_segment(
+                                [
+                                    egui::pos2(needle_x, rect.min.y + 2.0),
+                                    egui::pos2(needle_x, rect.max.y - 2.0),
+                                ],
+                                Stroke::new(3.5_f32, needle_color),
+                            );
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(hz_str).monospace().size(11.5).color(Color32::from_gray(175)));
+                            if let Some(cents) = cents_val {
+                                let cent_text = if in_tune {
+                                    format!("IN TUNE ({cents:+.1} c)")
+                                } else if cents < 0.0 {
+                                    format!("FLAT ({cents:+.1} c)")
+                                } else {
+                                    format!("SHARP ({cents:+.1} c)")
+                                };
+                                ui.label(
+                                    RichText::new(cent_text)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(note_color),
+                                );
+                            }
+                        });
+                    });
+                });
+            });
     }
 
     fn render_asio_status_bar(&mut self, ui: &mut egui::Ui) {
@@ -965,6 +1454,207 @@ impl AmpApp {
                 draw_level_meter(ui, "Output (Post)", &mut self.output_meter, "LIMIT");
             });
     }
+
+    fn render_gate_and_eq_card(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(28, 31, 38))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                // --- Pre-Amp Noise Gate ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("NOISE GATE (PRE-AMP)").strong().size(13.5));
+                    if self.gate.enabled {
+                        let open = self.state.gate_gain() > 0.5;
+                        let (label, color) = if open {
+                            ("OPEN", Color32::from_rgb(38, 145, 80))
+                        } else {
+                            ("GATED", Color32::from_rgb(175, 115, 35))
+                        };
+                        status_pill(ui, label, color);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.checkbox(&mut self.gate.enabled, "Enable Gate").changed() {
+                            self.state.set_gate_enabled(self.gate.enabled);
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.add_enabled_ui(self.gate.enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([105.0, 20.0], egui::Label::new("Threshold"));
+                        let slider = egui::Slider::new(&mut self.gate.threshold_db, -80.0..=-10.0)
+                            .suffix(" dB")
+                            .fixed_decimals(1);
+                        if ui.add_sized([ui.available_width() - 62.0, 20.0], slider).changed() {
+                            self.state.set_gate_threshold_db(self.gate.threshold_db);
+                        }
+                        if ui.small_button("-50 dB").clicked() {
+                            self.gate.threshold_db = -50.0;
+                            self.state.set_gate_threshold_db(-50.0);
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // --- 3-Band Tone Stack EQ ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("3-BAND TONE STACK EQ").strong().size(13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.checkbox(&mut self.eq.enabled, "Enable EQ").changed() {
+                            self.state.set_eq_enabled(self.eq.enabled);
+                        }
+                        if ui.small_button("Flat (0 dB)").clicked() {
+                            self.eq.bass_db = 0.0;
+                            self.eq.mid_db = 0.0;
+                            self.eq.treble_db = 0.0;
+                            self.state.set_eq_bass_db(0.0);
+                            self.state.set_eq_mid_db(0.0);
+                            self.state.set_eq_treble_db(0.0);
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.add_enabled_ui(self.eq.enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([105.0, 20.0], egui::Label::new("Bass (120 Hz)"));
+                        let slider = egui::Slider::new(&mut self.eq.bass_db, -12.0..=12.0)
+                            .suffix(" dB")
+                            .fixed_decimals(1);
+                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
+                            self.state.set_eq_bass_db(self.eq.bass_db);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([105.0, 20.0], egui::Label::new("Mid (800 Hz)"));
+                        let slider = egui::Slider::new(&mut self.eq.mid_db, -12.0..=12.0)
+                            .suffix(" dB")
+                            .fixed_decimals(1);
+                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
+                            self.state.set_eq_mid_db(self.eq.mid_db);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([105.0, 20.0], egui::Label::new("Treble (3.2 kHz)"));
+                        let slider = egui::Slider::new(&mut self.eq.treble_db, -12.0..=12.0)
+                            .suffix(" dB")
+                            .fixed_decimals(1);
+                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
+                            self.state.set_eq_treble_db(self.eq.treble_db);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_spatial_effects_card(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(28, 31, 38))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                // --- Delay ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("DELAY (POST-CAB)").strong().size(13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.checkbox(&mut self.delay.enabled, "Enable Delay").changed() {
+                            self.state.set_delay_enabled(self.delay.enabled);
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.add_enabled_ui(self.delay.enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([105.0, 20.0], egui::Label::new("Time"));
+                        let slider = egui::Slider::new(&mut self.delay.time_ms, 20.0..=1000.0)
+                            .suffix(" ms")
+                            .fixed_decimals(0);
+                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
+                            self.state.set_delay_time_ms(self.delay.time_ms);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([105.0, 20.0], egui::Label::new("Feedback"));
+                        let mut fb_pct = self.delay.feedback * 100.0;
+                        let slider = egui::Slider::new(&mut fb_pct, 0.0..=85.0)
+                            .suffix(" %")
+                            .fixed_decimals(0);
+                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
+                            self.delay.feedback = fb_pct / 100.0;
+                            self.state.set_delay_feedback(self.delay.feedback);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([105.0, 20.0], egui::Label::new("Mix"));
+                        let mut mix_pct = self.delay.mix * 100.0;
+                        let slider = egui::Slider::new(&mut mix_pct, 0.0..=100.0)
+                            .suffix(" %")
+                            .fixed_decimals(0);
+                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
+                            self.delay.mix = mix_pct / 100.0;
+                            self.state.set_delay_mix(self.delay.mix);
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // --- Reverb ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("REVERB (FREEVERB)").strong().size(13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.checkbox(&mut self.reverb.enabled, "Enable Reverb").changed() {
+                            self.state.set_reverb_enabled(self.reverb.enabled);
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.add_enabled_ui(self.reverb.enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([105.0, 20.0], egui::Label::new("Room Size"));
+                        let mut size_pct = self.reverb.room_size * 100.0;
+                        let slider = egui::Slider::new(&mut size_pct, 0.0..=100.0)
+                            .suffix(" %")
+                            .fixed_decimals(0);
+                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
+                            self.reverb.room_size = size_pct / 100.0;
+                            self.state.set_reverb_room_size(self.reverb.room_size);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([105.0, 20.0], egui::Label::new("Damping"));
+                        let mut damp_pct = self.reverb.damping * 100.0;
+                        let slider = egui::Slider::new(&mut damp_pct, 0.0..=100.0)
+                            .suffix(" %")
+                            .fixed_decimals(0);
+                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
+                            self.reverb.damping = damp_pct / 100.0;
+                            self.state.set_reverb_damping(self.reverb.damping);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([105.0, 20.0], egui::Label::new("Mix"));
+                        let mut mix_pct = self.reverb.mix * 100.0;
+                        let slider = egui::Slider::new(&mut mix_pct, 0.0..=100.0)
+                            .suffix(" %")
+                            .fixed_decimals(0);
+                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
+                            self.reverb.mix = mix_pct / 100.0;
+                            self.state.set_reverb_mix(self.reverb.mix);
+                        }
+                    });
+                });
+            });
+    }
 }
 
 impl eframe::App for AmpApp {
@@ -977,8 +1667,9 @@ impl eframe::App for AmpApp {
         // 2. Receive any completed background .nam / .wav loads and hot-swap them lock-free.
         self.poll_background_loads();
 
-        // 3. Update level meters and smoothed DSP CPU telemetry.
+        // 3. Update level meters, smoothed DSP CPU telemetry, and optional tuner.
         self.update_meters_and_telemetry();
+        self.update_tuner();
 
         // 4. Request smooth 60 FPS repaints while audio or loading is active.
         if self.host.is_some() || self.loading_nam || self.loading_cab {
@@ -996,10 +1687,20 @@ impl eframe::App for AmpApp {
                 ui.add_space(8.0);
                 self.render_asio_status_bar(ui);
                 self.render_io_settings(ui);
-                ui.add_space(10.0);
-                self.render_model_cards(ui);
-                ui.add_space(10.0);
-                self.render_gain_and_meters(ui);
+                self.render_tuner_panel(ui);
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.render_model_cards(ui);
+                        ui.add_space(8.0);
+                        self.render_gate_and_eq_card(ui);
+                        ui.add_space(8.0);
+                        self.render_spatial_effects_card(ui);
+                        ui.add_space(8.0);
+                        self.render_gain_and_meters(ui);
+                    });
             });
     }
 
