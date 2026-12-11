@@ -1,5 +1,82 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use atomic_float::AtomicF32;
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
+
+use crate::dsp::processor::{CabStage, NamStage};
+
+/// Default capacity of the lock-free model swap command and trash ring buffers.
+pub const DSP_QUEUE_CAPACITY: usize = 32;
+
+/// Lock-free commands sent from the UI/main thread to the audio thread.
+///
+/// Heavy model loading and prewarming happen off-thread; only ready-to-use boxed stages
+/// cross the queue into the real-time callback.
+pub enum DspCommand {
+    /// Replace the active NAM amp model (`None` clears the model to clean passthrough).
+    SetNam(Option<Box<NamStage>>),
+    /// Replace the active cabinet IR stage (`None` clears the IR).
+    SetCab(Option<Box<CabStage>>),
+}
+
+/// Old DSP stages returned from the audio thread to the UI/main thread for safe deallocation.
+///
+/// The audio thread MUST NEVER drop boxed models or convolution engines directly.
+#[allow(dead_code)]
+pub enum DspTrash {
+    Nam(Box<NamStage>),
+    Cab(Box<CabStage>),
+}
+
+/// UI/main-thread endpoints of the lock-free model swap queues.
+pub struct DspUiHandle {
+    cmd_prod: HeapProd<DspCommand>,
+    trash_cons: HeapCons<DspTrash>,
+}
+
+impl DspUiHandle {
+    /// Sends a hot-swap command to the audio thread without blocking.
+    pub fn send_command(&mut self, cmd: DspCommand) -> Result<(), DspCommand> {
+        self.cmd_prod.try_push(cmd)
+    }
+
+    /// Safely drops all old DSP stages returned by the audio thread.
+    ///
+    /// Call periodically on the UI/main thread (e.g. every frame).
+    pub fn drain_trash(&mut self) -> usize {
+        let mut count = 0;
+        while let Some(old_stage) = self.trash_cons.try_pop() {
+            drop(old_stage);
+            count += 1;
+        }
+        count
+    }
+}
+
+/// Audio-thread endpoints of the lock-free model swap queues.
+pub struct DspAudioHandle {
+    pub cmd_cons: HeapCons<DspCommand>,
+    pub trash_prod: HeapProd<DspTrash>,
+}
+
+/// Creates a paired `(DspUiHandle, DspAudioHandle)` for lock-free model hot-swapping.
+pub fn create_dsp_queues(capacity: usize) -> (DspUiHandle, DspAudioHandle) {
+    let cap = capacity.max(4);
+    let (cmd_prod, cmd_cons) = HeapRb::<DspCommand>::new(cap).split();
+    let (trash_prod, trash_cons) = HeapRb::<DspTrash>::new(cap).split();
+    (
+        DspUiHandle {
+            cmd_prod,
+            trash_cons,
+        },
+        DspAudioHandle {
+            cmd_cons,
+            trash_prod,
+        },
+    )
+}
+
 /// Lock-free shared state between the audio thread and the main/UI thread.
 ///
 /// All fields use atomic operations so the audio callbacks never block or allocate.
@@ -9,10 +86,10 @@ pub struct SharedState {
     pub running: AtomicBool,
 
     // --- Real-time DSP parameters (written by CLI/UI, read by audio thread) ---
-    /// Input gain in dB (stored as f32 bits).
-    input_gain_db_bits: AtomicU32,
-    /// Output volume in dB (stored as f32 bits).
-    output_volume_db_bits: AtomicU32,
+    /// Input gain in dB.
+    input_gain_db: AtomicF32,
+    /// Output volume in dB.
+    output_volume_db: AtomicF32,
     /// When true, bypasses the NAM amp model.
     amp_bypass: AtomicBool,
     /// When true, bypasses the cabinet IR convolution.
@@ -23,12 +100,12 @@ pub struct SharedState {
     pub input_callbacks: AtomicU64,
     /// Number of output callbacks executed.
     pub output_callbacks: AtomicU64,
-    /// Peak absolute input amplitude on Ch1 (stored as IEEE-754 f32 bits; non-negative floats preserve order).
-    pub ch1_peak_bits: AtomicU32,
-    /// Peak absolute input amplitude on Ch2 (stored as IEEE-754 f32 bits).
-    pub ch2_peak_bits: AtomicU32,
-    /// Peak absolute output amplitude (stored as IEEE-754 f32 bits).
-    pub output_peak_bits: AtomicU32,
+    /// Peak absolute input amplitude on Ch1.
+    ch1_peak: AtomicF32,
+    /// Peak absolute input amplitude on Ch2.
+    ch2_peak: AtomicF32,
+    /// Peak absolute output amplitude (post-limiter).
+    output_peak: AtomicF32,
     /// Number of samples dropped in the input callback because the ring buffer was full.
     pub buffer_overruns: AtomicU64,
     /// Number of samples filled with silence in the output callback because the ring buffer was empty.
@@ -55,15 +132,15 @@ impl SharedState {
     pub fn new() -> Self {
         Self {
             running: AtomicBool::new(true),
-            input_gain_db_bits: AtomicU32::new(0.0_f32.to_bits()),
-            output_volume_db_bits: AtomicU32::new(0.0_f32.to_bits()),
+            input_gain_db: AtomicF32::new(0.0),
+            output_volume_db: AtomicF32::new(0.0),
             amp_bypass: AtomicBool::new(false),
             ir_bypass: AtomicBool::new(false),
             input_callbacks: AtomicU64::new(0),
             output_callbacks: AtomicU64::new(0),
-            ch1_peak_bits: AtomicU32::new(0),
-            ch2_peak_bits: AtomicU32::new(0),
-            output_peak_bits: AtomicU32::new(0),
+            ch1_peak: AtomicF32::new(0.0),
+            ch2_peak: AtomicF32::new(0.0),
+            output_peak: AtomicF32::new(0.0),
             buffer_overruns: AtomicU64::new(0),
             buffer_underruns: AtomicU64::new(0),
             input_stream_errors: AtomicU64::new(0),
@@ -77,24 +154,24 @@ impl SharedState {
 
     #[inline]
     pub fn input_gain_db(&self) -> f32 {
-        f32::from_bits(self.input_gain_db_bits.load(Ordering::Relaxed))
+        self.input_gain_db.load(Ordering::Relaxed)
     }
 
     #[inline]
     pub fn set_input_gain_db(&self, db: f32) {
-        self.input_gain_db_bits
-            .store(db.clamp(-48.0, 48.0).to_bits(), Ordering::Relaxed);
+        self.input_gain_db
+            .store(db.clamp(-48.0, 48.0), Ordering::Relaxed);
     }
 
     #[inline]
     pub fn output_volume_db(&self) -> f32 {
-        f32::from_bits(self.output_volume_db_bits.load(Ordering::Relaxed))
+        self.output_volume_db.load(Ordering::Relaxed)
     }
 
     #[inline]
     pub fn set_output_volume_db(&self, db: f32) {
-        self.output_volume_db_bits
-            .store(db.clamp(-60.0, 24.0).to_bits(), Ordering::Relaxed);
+        self.output_volume_db
+            .store(db.clamp(-60.0, 24.0), Ordering::Relaxed);
     }
 
     #[inline]
@@ -120,14 +197,14 @@ impl SharedState {
     #[inline]
     pub fn record_input_callback(&self, ch1_peak: f32, ch2_peak: f32) {
         self.input_callbacks.fetch_add(1, Ordering::Relaxed);
-        update_atomic_peak(&self.ch1_peak_bits, ch1_peak);
-        update_atomic_peak(&self.ch2_peak_bits, ch2_peak);
+        update_atomic_peak(&self.ch1_peak, ch1_peak);
+        update_atomic_peak(&self.ch2_peak, ch2_peak);
     }
 
     #[inline]
     pub fn record_output_callback(&self, out_peak: f32, elapsed_us: u64, block_frames: usize) {
         self.output_callbacks.fetch_add(1, Ordering::Relaxed);
-        update_atomic_peak(&self.output_peak_bits, out_peak);
+        update_atomic_peak(&self.output_peak, out_peak);
         self.dsp_time_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
         self.dsp_time_max_us.fetch_max(elapsed_us, Ordering::Relaxed);
         self.dsp_time_count.fetch_add(1, Ordering::Relaxed);
@@ -155,6 +232,14 @@ impl SharedState {
         self.output_stream_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Resets cumulative xrun and stream error counters (e.g. on user request or reconnect).
+    pub fn reset_counters(&self) {
+        self.buffer_overruns.store(0, Ordering::Relaxed);
+        self.buffer_underruns.store(0, Ordering::Relaxed);
+        self.input_stream_errors.store(0, Ordering::Relaxed);
+        self.output_stream_errors.store(0, Ordering::Relaxed);
+    }
+
     /// Takes a snapshot and resets the interval peak meters and DSP timing window.
     pub fn take_meter_snapshot(&self) -> StatsSnapshot {
         let time_sum = self.dsp_time_sum_us.swap(0, Ordering::Relaxed);
@@ -169,9 +254,9 @@ impl SharedState {
         StatsSnapshot {
             input_callbacks: self.input_callbacks.load(Ordering::Relaxed),
             output_callbacks: self.output_callbacks.load(Ordering::Relaxed),
-            ch1_peak: f32::from_bits(self.ch1_peak_bits.swap(0, Ordering::Relaxed)),
-            ch2_peak: f32::from_bits(self.ch2_peak_bits.swap(0, Ordering::Relaxed)),
-            output_peak: f32::from_bits(self.output_peak_bits.swap(0, Ordering::Relaxed)),
+            ch1_peak: self.ch1_peak.swap(0.0, Ordering::Relaxed),
+            ch2_peak: self.ch2_peak.swap(0.0, Ordering::Relaxed),
+            output_peak: self.output_peak.swap(0.0, Ordering::Relaxed),
             overruns: self.buffer_overruns.load(Ordering::Relaxed),
             underruns: self.buffer_underruns.load(Ordering::Relaxed),
             input_errors: self.input_stream_errors.load(Ordering::Relaxed),
@@ -184,13 +269,13 @@ impl SharedState {
 }
 
 #[inline]
-fn update_atomic_peak(target: &AtomicU32, peak: f32) {
+fn update_atomic_peak(target: &AtomicF32, peak: f32) {
     if peak.is_finite() && peak > 0.0 {
-        target.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        target.fetch_max(peak, Ordering::Relaxed);
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct StatsSnapshot {
     pub input_callbacks: u64,
     pub output_callbacks: u64,

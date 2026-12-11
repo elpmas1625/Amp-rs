@@ -1,14 +1,18 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
+use neural_amp_modeler_rs::SystemSnapshot;
 use neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimAdapter;
 use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
 use neural_amp_modeler_rs::dsp::cabsim::loader::CabSimIr;
 use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
 use neural_amp_modeler_rs::loader::{LoadOptions, load_and_build_model};
 use neural_amp_modeler_rs::models::{NamModel, StaticModel};
-use neural_amp_modeler_rs::SystemSnapshot;
+use ringbuf::HeapProd;
+use ringbuf::traits::Producer;
 use tracing::{info, warn};
+
+use crate::state::{DspCommand, DspTrash};
 
 /// Default UPOLS partition size for cabinet IR convolution (64 samples = 1.33 ms @ 48 kHz).
 pub const DEFAULT_IR_PARTITION_SIZE: usize = 64;
@@ -16,6 +20,10 @@ pub const DEFAULT_IR_PARTITION_SIZE: usize = 64;
 /// Maximum mono samples processed per internal chunk without allocating.
 /// Any larger host callback block is automatically split into chunks of this size.
 const MAX_PROCESS_BLOCK: usize = 4096;
+
+/// Short fade-in length (in samples) applied after hot-swapping a NAM model or cabinet IR
+/// to suppress click/pop transients (~1.33 ms @ 48 kHz).
+const SWAP_FADE_SAMPLES: usize = 64;
 
 /// Configuration used off the real-time thread to construct a [`Processor`].
 #[derive(Debug, Clone)]
@@ -94,7 +102,8 @@ pub struct ProcessorSummary {
     pub cab_ir: Option<CabIrSummary>,
 }
 
-struct NamStage {
+/// Ready-to-run NAM neural amp stage (constructed off the audio thread).
+pub struct NamStage {
     model: Box<StaticModel>,
     input_mult_adj: f32,
     output_mult_adj: f32,
@@ -104,18 +113,161 @@ struct NamStage {
     dummy_out_r: Vec<f32>,
 }
 
+/// Ready-to-run cabinet IR convolution stage (constructed off the audio thread).
+pub struct CabStage {
+    adapter: CabSimAdapter,
+}
+
+/// Loads and prewarms a `.nam` / `.namb` model off the real-time audio thread.
+pub fn build_nam_stage(path: &Path, host_sample_rate: u32) -> Result<(Box<NamStage>, NamModelSummary)> {
+    let sys = SystemSnapshot::capture();
+    let mut pair = load_and_build_model(path, &sys, false, LoadOptions::default())
+        .with_context(|| format!("Failed to load NAM model '{}'", path.display()))?;
+
+    let mut model = pair
+        .model_l
+        .take()
+        .ok_or_else(|| anyhow!("Loaded NAM model '{}' has no mono/left model", path.display()))?;
+
+    // Prewarm neural state so the first audio block is stable with no startup pop.
+    model.prewarm(2048);
+
+    let model_sr = pair.sample_rate;
+    let (resampler, resampler_latency, dummy_in_r, dummy_out_r) =
+        if model_sr != host_sample_rate && model_sr > 0 {
+            warn!(
+                host_sr = host_sample_rate,
+                model_sr,
+                "NAM model sample rate differs from host sample rate; enabling polyphase resampler"
+            );
+            let buf = StreamingResampleBuffer::new(
+                host_sample_rate,
+                model_sr,
+                MAX_PROCESS_BLOCK,
+            )
+            .map_err(|code| {
+                anyhow!(
+                    "Failed to build NAM resampler ({host_sample_rate} Hz -> {model_sr} Hz): {code:?}"
+                )
+            })?;
+            let latency = buf.latency_samples();
+            (
+                Some(buf),
+                latency,
+                vec![0.0_f32; MAX_PROCESS_BLOCK],
+                vec![0.0_f32; MAX_PROCESS_BLOCK],
+            )
+        } else {
+            (None, 0, Vec::new(), Vec::new())
+        };
+
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+
+    let nam_summary = NamModelSummary {
+        file_name,
+        architecture: pair.architecture.clone(),
+        topology: pair.topology.clone(),
+        model_sample_rate: model_sr,
+        resampled: resampler.is_some(),
+        resampler_latency_samples: resampler_latency,
+        input_mult_adj: pair.input_mult_adj,
+        output_mult_adj: pair.output_mult_adj,
+    };
+
+    info!(
+        model = %nam_summary.file_name,
+        arch = %nam_summary.architecture,
+        topology = %nam_summary.topology,
+        model_sr = nam_summary.model_sample_rate,
+        resampled = nam_summary.resampled,
+        input_adj = nam_summary.input_mult_adj,
+        output_adj = nam_summary.output_mult_adj,
+        "NAM model loaded and prewarmed"
+    );
+
+    let stage = Box::new(NamStage {
+        model,
+        input_mult_adj: pair.input_mult_adj,
+        output_mult_adj: pair.output_mult_adj,
+        resampler,
+        dummy_in_r,
+        dummy_out_r,
+    });
+
+    Ok((stage, nam_summary))
+}
+
+/// Loads and builds a UPOLS cabinet IR stage off the real-time audio thread.
+pub fn build_cab_stage(
+    path: &Path,
+    host_sample_rate: u32,
+    ir_partition_size: usize,
+    ir_normalize: bool,
+) -> Result<(Box<CabStage>, CabIrSummary)> {
+    let ir = CabSimIr::load(path, host_sample_rate, ir_normalize)
+        .with_context(|| format!("Failed to load cabinet IR '{}'", path.display()))?;
+
+    let partition_size = ir_partition_size.max(16);
+    let conv = ConvEngine::new(&ir.samples, partition_size).map_err(|code| {
+        anyhow!(
+            "Failed to build UPOLS convolution engine for '{}': {code:?}",
+            path.display()
+        )
+    })?;
+
+    let latency_samples = conv.latency_samples();
+    let num_partitions = conv.num_partitions();
+    let adapter = CabSimAdapter::new(Box::new(conv))
+        .map_err(|code| anyhow!("Failed to initialize CabSimAdapter: {code:?}"))?;
+
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+
+    let ir_summary = CabIrSummary {
+        file_name,
+        original_rate: ir.original_rate,
+        sample_rate: ir.sample_rate,
+        ir_samples: ir.samples.len(),
+        partition_size,
+        num_partitions,
+        latency_samples,
+        normalized: ir.normalized,
+    };
+
+    info!(
+        ir = %ir_summary.file_name,
+        orig_sr = ir_summary.original_rate,
+        sr = ir_summary.sample_rate,
+        samples = ir_summary.ir_samples,
+        partition = ir_summary.partition_size,
+        partitions = ir_summary.num_partitions,
+        latency_samples = ir_summary.latency_samples,
+        normalized = ir_summary.normalized,
+        "Cabinet IR loaded"
+    );
+
+    Ok((Box::new(CabStage { adapter }), ir_summary))
+}
+
 /// Audio-thread DSP processing pipeline.
 ///
 /// Signal chain:
 /// `Input Gain -> NAM Inference (with optional resampling) -> Cabinet IR -> Output Volume -> Safety Limiter`
 ///
-/// All buffers and models are allocated off the audio thread in [`Processor::build`].
+/// All buffers and models are allocated off the audio thread in [`Processor::build`]
+/// or hot-swapped via [`Processor::apply_command`].
 /// [`Processor::process_block`] performs zero heap allocations and zero locks.
 pub struct Processor {
-    nam: Option<NamStage>,
-    cab: Option<CabSimAdapter>,
+    nam: Option<Box<NamStage>>,
+    cab: Option<Box<CabStage>>,
     work_buf: Vec<f32>,
     summary: ProcessorSummary,
+    swap_fade_remaining: usize,
 }
 
 impl Default for Processor {
@@ -132,6 +284,7 @@ impl Processor {
             cab: None,
             work_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
             summary: ProcessorSummary::default(),
+            swap_fade_remaining: 0,
         }
     }
 
@@ -139,138 +292,23 @@ impl Processor {
     pub fn build(config: &ProcessorConfig, host_sample_rate: u32) -> Result<Self> {
         let mut summary = ProcessorSummary::default();
 
-        // 1. Load optional NAM model (.nam / .namb)
         let nam = if let Some(ref path) = config.nam_path {
-            let sys = SystemSnapshot::capture();
-            let mut pair = load_and_build_model(path, &sys, false, LoadOptions::default())
-                .with_context(|| format!("Failed to load NAM model '{}'", path.display()))?;
-
-            let mut model = pair
-                .model_l
-                .take()
-                .ok_or_else(|| anyhow!("Loaded NAM model '{}' has no mono/left model", path.display()))?;
-
-            // Prewarm neural state so the first audio block is stable with no startup pop.
-            model.prewarm(2048);
-
-            let model_sr = pair.sample_rate;
-            let (resampler, resampler_latency, dummy_in_r, dummy_out_r) =
-                if model_sr != host_sample_rate && model_sr > 0 {
-                    warn!(
-                        host_sr = host_sample_rate,
-                        model_sr,
-                        "NAM model sample rate differs from host sample rate; enabling polyphase resampler"
-                    );
-                    let buf = StreamingResampleBuffer::new(
-                        host_sample_rate,
-                        model_sr,
-                        MAX_PROCESS_BLOCK,
-                    )
-                    .map_err(|code| {
-                        anyhow!(
-                            "Failed to build NAM resampler ({host_sample_rate} Hz -> {model_sr} Hz): {code:?}"
-                        )
-                    })?;
-                    let latency = buf.latency_samples();
-                    (
-                        Some(buf),
-                        latency,
-                        vec![0.0_f32; MAX_PROCESS_BLOCK],
-                        vec![0.0_f32; MAX_PROCESS_BLOCK],
-                    )
-                } else {
-                    (None, 0, Vec::new(), Vec::new())
-                };
-
-            let file_name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-
-            let nam_summary = NamModelSummary {
-                file_name,
-                architecture: pair.architecture.clone(),
-                topology: pair.topology.clone(),
-                model_sample_rate: model_sr,
-                resampled: resampler.is_some(),
-                resampler_latency_samples: resampler_latency,
-                input_mult_adj: pair.input_mult_adj,
-                output_mult_adj: pair.output_mult_adj,
-            };
-
-            info!(
-                model = %nam_summary.file_name,
-                arch = %nam_summary.architecture,
-                topology = %nam_summary.topology,
-                model_sr = nam_summary.model_sample_rate,
-                resampled = nam_summary.resampled,
-                input_adj = nam_summary.input_mult_adj,
-                output_adj = nam_summary.output_mult_adj,
-                "NAM model loaded and prewarmed"
-            );
-
+            let (stage, nam_summary) = build_nam_stage(path, host_sample_rate)?;
             summary.nam_model = Some(nam_summary);
-
-            Some(NamStage {
-                model,
-                input_mult_adj: pair.input_mult_adj,
-                output_mult_adj: pair.output_mult_adj,
-                resampler,
-                dummy_in_r,
-                dummy_out_r,
-            })
+            Some(stage)
         } else {
             None
         };
 
-        // 2. Load optional cabinet IR (.wav)
         let cab = if let Some(ref path) = config.ir_path {
-            let ir = CabSimIr::load(path, host_sample_rate, config.ir_normalize)
-                .with_context(|| format!("Failed to load cabinet IR '{}'", path.display()))?;
-
-            let partition_size = config.ir_partition_size.max(16);
-            let conv = ConvEngine::new(&ir.samples, partition_size).map_err(|code| {
-                anyhow!(
-                    "Failed to build UPOLS convolution engine for '{}': {code:?}",
-                    path.display()
-                )
-            })?;
-
-            let latency_samples = conv.latency_samples();
-            let num_partitions = conv.num_partitions();
-            let adapter = CabSimAdapter::new(Box::new(conv))
-                .map_err(|code| anyhow!("Failed to initialize CabSimAdapter: {code:?}"))?;
-
-            let file_name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-
-            let ir_summary = CabIrSummary {
-                file_name,
-                original_rate: ir.original_rate,
-                sample_rate: ir.sample_rate,
-                ir_samples: ir.samples.len(),
-                partition_size,
-                num_partitions,
-                latency_samples,
-                normalized: ir.normalized,
-            };
-
-            info!(
-                ir = %ir_summary.file_name,
-                orig_sr = ir_summary.original_rate,
-                sr = ir_summary.sample_rate,
-                samples = ir_summary.ir_samples,
-                partition = ir_summary.partition_size,
-                partitions = ir_summary.num_partitions,
-                latency_samples = ir_summary.latency_samples,
-                normalized = ir_summary.normalized,
-                "Cabinet IR loaded"
-            );
-
+            let (stage, ir_summary) = build_cab_stage(
+                path,
+                host_sample_rate,
+                config.ir_partition_size,
+                config.ir_normalize,
+            )?;
             summary.cab_ir = Some(ir_summary);
-            Some(adapter)
+            Some(stage)
         } else {
             None
         };
@@ -280,6 +318,7 @@ impl Processor {
             cab,
             work_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
             summary,
+            swap_fade_remaining: 0,
         })
     }
 
@@ -292,14 +331,36 @@ impl Processor {
             .map_err(|code| anyhow!("CabSimAdapter init failed: {code:?}"))?;
         Ok(Self {
             nam: None,
-            cab: Some(adapter),
+            cab: Some(Box::new(CabStage { adapter })),
             work_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
             summary: ProcessorSummary::default(),
+            swap_fade_remaining: 0,
         })
     }
 
     pub fn summary(&self) -> &ProcessorSummary {
         &self.summary
+    }
+
+    /// Applies a lock-free hot-swap command on the audio thread.
+    ///
+    /// Any replaced stage is pushed into `trash_prod` so it is deallocated on the UI thread
+    /// rather than calling `drop` inside the real-time audio callback.
+    pub fn apply_command(&mut self, cmd: DspCommand, trash_prod: &mut HeapProd<DspTrash>) {
+        match cmd {
+            DspCommand::SetNam(new_nam) => {
+                if let Some(old_nam) = std::mem::replace(&mut self.nam, new_nam) {
+                    let _ = trash_prod.try_push(DspTrash::Nam(old_nam));
+                }
+                self.swap_fade_remaining = SWAP_FADE_SAMPLES;
+            }
+            DspCommand::SetCab(new_cab) => {
+                if let Some(old_cab) = std::mem::replace(&mut self.cab, new_cab) {
+                    let _ = trash_prod.try_push(DspTrash::Cab(old_cab));
+                }
+                self.swap_fade_remaining = SWAP_FADE_SAMPLES;
+            }
+        }
     }
 
     /// Processes a mono audio block in-place on the real-time audio thread.
@@ -366,12 +427,19 @@ impl Processor {
             if !params.ir_bypass
                 && let Some(ref mut cab) = self.cab
             {
-                cab.process_block(chunk, None);
+                cab.adapter.process_block(chunk, None);
             }
 
-            // Stage 4: Output Volume + Mandatory Safety Limiter
+            // Stage 4: Output Volume + Optional Swap Fade-In + Mandatory Safety Limiter
             for s in chunk.iter_mut() {
-                *s = safety_limit(*s * output_gain);
+                let mut v = *s * output_gain;
+                if self.swap_fade_remaining > 0 {
+                    let done = SWAP_FADE_SAMPLES - self.swap_fade_remaining;
+                    let ramp = done as f32 / SWAP_FADE_SAMPLES as f32;
+                    v *= ramp;
+                    self.swap_fade_remaining -= 1;
+                }
+                *s = safety_limit(v);
             }
         }
     }
@@ -411,6 +479,8 @@ pub fn safety_limit(sample: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::create_dsp_queues;
+    use ringbuf::traits::Consumer;
 
     #[test]
     fn safety_limit_handles_non_finite_values() {
@@ -501,5 +571,34 @@ mod tests {
         proc.process_block(&mut block, &params);
 
         assert!((block[0] - 0.42).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hot_swap_returns_old_stage_to_trash_queue_and_fades_in() {
+        let partition = 64;
+        let mut ir = vec![0.0_f32; 128];
+        ir[0] = 1.0;
+
+        let mut proc = Processor::with_ir_samples(&ir, partition).expect("build cab IR processor");
+        let (mut ui_handle, mut audio_handle) = create_dsp_queues(8);
+
+        // Send a command to clear the cabinet IR.
+        assert!(ui_handle.send_command(DspCommand::SetCab(None)).is_ok());
+
+        // Audio thread drains command queue -> old CabStage must move to trash queue.
+        while let Some(cmd) = audio_handle.cmd_cons.try_pop() {
+            proc.apply_command(cmd, &mut audio_handle.trash_prod);
+        }
+
+        // UI thread drains trash queue -> exactly 1 old stage dropped off-RT.
+        assert_eq!(ui_handle.drain_trash(), 1);
+        assert_eq!(ui_handle.drain_trash(), 0);
+
+        // First sample after swap starts at 0.0 (fade-in) and ramps up smoothly.
+        let mut block = vec![0.5_f32; SWAP_FADE_SAMPLES + 4];
+        proc.process_block(&mut block, &DspParams::default());
+        assert_eq!(block[0], 0.0);
+        assert!(block[SWAP_FADE_SAMPLES / 2] > 0.2 && block[SWAP_FADE_SAMPLES / 2] < 0.3);
+        assert!((block[SWAP_FADE_SAMPLES] - 0.5).abs() < 1e-6);
     }
 }

@@ -9,7 +9,9 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tracing::{info, warn};
 
 use crate::dsp::processor::{DspParams, Processor, ProcessorConfig, ProcessorSummary};
-use crate::state::SharedState;
+use crate::state::{
+    DSP_QUEUE_CAPACITY, DspAudioHandle, DspCommand, DspUiHandle, SharedState, create_dsp_queues,
+};
 
 /// Default device name substring for YAMAHA AG03 ASIO driver.
 pub const DEFAULT_ASIO_DEVICE_HINT: &str = "Yamaha Steinberg USB ASIO";
@@ -79,13 +81,15 @@ pub struct ActiveStreamInfo {
     pub dsp_summary: ProcessorSummary,
 }
 
-/// Owns the running ASIO input and output streams.
+/// Owns the running ASIO input and output streams plus the UI-side lock-free DSP swap handle.
 ///
 /// Keeping both streams alive in this struct guarantees they remain active
-/// until `AsioHost` is dropped.
+/// until `AsioHost` is dropped. Streams are declared before `dsp_ui` so they
+/// stop before any queued trash stages are dropped.
 pub struct AsioHost {
     _input_stream: Stream,
     _output_stream: Stream,
+    dsp_ui: DspUiHandle,
     pub info: ActiveStreamInfo,
 }
 
@@ -227,12 +231,14 @@ impl AsioHost {
         // Build and prewarm the DSP pipeline off the audio thread at the active output sample rate.
         let processor = Processor::build(dsp_config, out_config.sample_rate)?;
         let dsp_summary = processor.summary().clone();
+        let (dsp_ui, dsp_audio) = create_dsp_queues(DSP_QUEUE_CAPACITY);
         let output_stream = build_output_stream(
             out_device_ref,
             out_config,
             out_format,
             consumer,
             processor,
+            dsp_audio,
             state,
             max_buffered_samples,
         )?;
@@ -281,8 +287,19 @@ impl AsioHost {
         Ok(Self {
             _input_stream: input_stream,
             _output_stream: output_stream,
+            dsp_ui,
             info,
         })
+    }
+
+    /// Sends a lock-free DSP hot-swap command (NAM model or Cabinet IR) to the audio thread.
+    pub fn send_dsp_command(&mut self, cmd: DspCommand) -> std::result::Result<(), DspCommand> {
+        self.dsp_ui.send_command(cmd)
+    }
+
+    /// Drains and safely drops old DSP stages returned from the audio thread.
+    pub fn drain_dsp_trash(&mut self) -> usize {
+        self.dsp_ui.drain_trash()
     }
 }
 
@@ -415,6 +432,7 @@ fn build_output_stream(
     sample_format: SampleFormat,
     consumer: HeapCons<f32>,
     processor: Processor,
+    dsp_audio: DspAudioHandle,
     state: Arc<SharedState>,
     drift_bounds: Option<(usize, usize)>,
 ) -> Result<Stream> {
@@ -424,6 +442,7 @@ fn build_output_stream(
             config,
             consumer,
             processor,
+            dsp_audio,
             state,
             drift_bounds,
         ),
@@ -432,6 +451,7 @@ fn build_output_stream(
             config,
             consumer,
             processor,
+            dsp_audio,
             state,
             drift_bounds,
         ),
@@ -440,6 +460,7 @@ fn build_output_stream(
             config,
             consumer,
             processor,
+            dsp_audio,
             state,
             drift_bounds,
         ),
@@ -448,6 +469,7 @@ fn build_output_stream(
             config,
             consumer,
             processor,
+            dsp_audio,
             state,
             drift_bounds,
         ),
@@ -456,6 +478,7 @@ fn build_output_stream(
             config,
             consumer,
             processor,
+            dsp_audio,
             state,
             drift_bounds,
         ),
@@ -468,6 +491,7 @@ fn build_typed_output_stream<T>(
     config: StreamConfig,
     mut consumer: HeapCons<f32>,
     mut processor: Processor,
+    mut dsp_audio: DspAudioHandle,
     state: Arc<SharedState>,
     drift_bounds: Option<(usize, usize)>,
 ) -> Result<Stream>
@@ -485,6 +509,11 @@ where
                 // Real-time audio callback: zero allocations, zero locks, zero I/O.
                 let start = Instant::now();
                 let zero_sample = T::from_sample(0.0_f32);
+
+                // Poll lock-free hot-swap queue; old stages go into trash_prod (never dropped here).
+                while let Some(cmd) = dsp_audio.cmd_cons.try_pop() {
+                    processor.apply_command(cmd, &mut dsp_audio.trash_prod);
+                }
 
                 if let Some((high_water, target)) = drift_bounds {
                     let occupied = consumer.occupied_len();

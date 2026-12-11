@@ -7,7 +7,10 @@ description = "Low-latency Pure Rust guitar amp simulator for Windows ASIO (YAMA
 [dependencies]
 NeuralAmpModeler-rs = "4.0"
 anyhow = "1"
+atomic_float = "1"
 cpal = { version = "0.18", features = ["asio"] }
+eframe = "0.31"
+rfd = "0.15"
 ringbuf = "0.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

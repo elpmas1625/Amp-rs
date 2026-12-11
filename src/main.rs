@@ -1,6 +1,7 @@
 mod audio;
 mod dsp;
 mod state;
+mod ui;
 
 use std::io::{self, BufRead};
 use std::path::PathBuf;
@@ -8,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use eframe::egui;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -18,8 +20,10 @@ use crate::audio::asio_host::{
 };
 use crate::dsp::processor::{DEFAULT_IR_PARTITION_SIZE, ProcessorConfig};
 use crate::state::SharedState;
+use crate::ui::app::{AmpApp, GuiLaunchConfig};
 
 struct CliArgs {
+    cli_mode: bool,
     list_devices: bool,
     device_hint: Option<String>,
     input_channel: usize,
@@ -36,6 +40,7 @@ struct CliArgs {
 }
 
 fn parse_args() -> Result<CliArgs> {
+    let mut cli_mode = false;
     let mut list_devices = false;
     let mut device_hint = Some(DEFAULT_ASIO_DEVICE_HINT.to_string());
     let mut input_channel = DEFAULT_INPUT_CHANNEL_INDEX;
@@ -53,19 +58,20 @@ fn parse_args() -> Result<CliArgs> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--cli" => cli_mode = true,
             "--list-devices" | "-l" => list_devices = true,
             "--device" | "-d" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("--device requires a device name argument"))?;
+                    .ok_or_else(|| anyhow!("--device requires a device name argument"))?;
                 device_hint = Some(value);
             }
             "--channel" | "-c" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("--channel requires a 1-based channel number"))?;
+                    .ok_or_else(|| anyhow!("--channel requires a 1-based channel number"))?;
                 let ch_1based: usize = value.parse().map_err(|_| {
-                    anyhow::anyhow!(
+                    anyhow!(
                         "Invalid channel number '{value}'; expected a positive integer (e.g. 2 for AG03 Ch2)"
                     )
                 })?;
@@ -79,7 +85,7 @@ fn parse_args() -> Result<CliArgs> {
             }
             "--output-device" | "-o" => {
                 let value = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("--output-device requires a WASAPI output device name")
+                    anyhow!("--output-device requires a WASAPI output device name")
                 })?;
                 output_mode = OutputMode::Wasapi;
                 output_device_hint = Some(value);
@@ -87,41 +93,39 @@ fn parse_args() -> Result<CliArgs> {
             "--nam" | "-n" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("--nam requires a path to a .nam/.namb file"))?;
+                    .ok_or_else(|| anyhow!("--nam requires a path to a .nam/.namb file"))?;
                 nam_path = Some(PathBuf::from(value));
             }
             "--ir" | "-i" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("--ir requires a path to a .wav IR file"))?;
+                    .ok_or_else(|| anyhow!("--ir requires a path to a .wav IR file"))?;
                 ir_path = Some(PathBuf::from(value));
             }
             "--input-gain" | "-g" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("--input-gain requires a dB value (e.g. 6.0)"))?;
+                    .ok_or_else(|| anyhow!("--input-gain requires a dB value (e.g. 6.0)"))?;
                 input_gain_db = value.parse().map_err(|_| {
-                    anyhow::anyhow!("Invalid --input-gain value '{value}'; expected a number in dB")
+                    anyhow!("Invalid --input-gain value '{value}'; expected a number in dB")
                 })?;
             }
             "--output-volume" | "-v" => {
                 let value = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("--output-volume requires a dB value (e.g. -3.0)")
+                    anyhow!("--output-volume requires a dB value (e.g. -3.0)")
                 })?;
                 output_volume_db = value.parse().map_err(|_| {
-                    anyhow::anyhow!(
-                        "Invalid --output-volume value '{value}'; expected a number in dB"
-                    )
+                    anyhow!("Invalid --output-volume value '{value}'; expected a number in dB")
                 })?;
             }
             "--bypass-amp" => bypass_amp = true,
             "--bypass-ir" => bypass_ir = true,
             "--ir-partition" => {
                 let value = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("--ir-partition requires a sample count (e.g. 64, 128, 256)")
+                    anyhow!("--ir-partition requires a sample count (e.g. 64, 128, 256)")
                 })?;
                 ir_partition_size = value.parse().map_err(|_| {
-                    anyhow::anyhow!("Invalid --ir-partition value '{value}'; expected a positive integer")
+                    anyhow!("Invalid --ir-partition value '{value}'; expected a positive integer")
                 })?;
                 if ir_partition_size < 16 {
                     anyhow::bail!("--ir-partition must be at least 16 samples");
@@ -130,11 +134,13 @@ fn parse_args() -> Result<CliArgs> {
             "--ir-normalize" => ir_normalize = true,
             "--help" | "-h" => {
                 println!(
-                    "amp-rs (Phase 2: NAM + Cabinet IR Real-Time Guitar Amp Simulator)\n\n\
+                    "amp-rs (Phase 3: Windows GUI Guitar Amp Simulator — NAM + Cabinet IR)\n\n\
                      USAGE:\n\
                      \x20 amp-rs [OPTIONS]\n\n\
+                     MODE OPTIONS:\n\
+                     \x20     --cli                   Run in headless CLI mode instead of launching the GUI\n\
+                     \x20 -l, --list-devices          List available ASIO and WASAPI output devices and exit\n\n\
                      AUDIO I/O OPTIONS:\n\
-                     \x20 -l, --list-devices          List available ASIO and WASAPI output devices and exit\n\
                      \x20 -d, --device <NAME>         Substring of ASIO input device name (default: \"{DEFAULT_ASIO_DEVICE_HINT}\")\n\
                      \x20 -c, --channel <NUM>         1-based input channel number (default: 2 for AG03 Ch2)\n\
                      \x20 -w, --wasapi-out            Output via Windows default WASAPI device (e.g. INZONE H9)\n\
@@ -159,6 +165,7 @@ fn parse_args() -> Result<CliArgs> {
     }
 
     Ok(CliArgs {
+        cli_mode,
         list_devices,
         device_hint,
         input_channel,
@@ -175,34 +182,7 @@ fn parse_args() -> Result<CliArgs> {
     })
 }
 
-fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
-    let cli = parse_args()?;
-
-    if cli.list_devices {
-        let asio_devices = list_asio_devices()?;
-        if asio_devices.is_empty() {
-            println!("No ASIO devices found.");
-        } else {
-            println!("Available ASIO devices:");
-            for (idx, name) in asio_devices.iter().enumerate() {
-                println!("  [{idx}] {name}");
-            }
-        }
-
-        let wasapi_devices = list_wasapi_output_devices()?;
-        println!("\nAvailable WASAPI output devices:");
-        for (idx, name) in wasapi_devices.iter().enumerate() {
-            println!("  [{idx}] {name}");
-        }
-        return Ok(());
-    }
-
+fn run_cli_mode(cli: CliArgs) -> Result<()> {
     let state = Arc::new(SharedState::new());
     state.set_input_gain_db(cli.input_gain_db);
     state.set_output_volume_db(cli.output_volume_db);
@@ -226,7 +206,7 @@ fn main() -> Result<()> {
     let host = AsioHost::start(&asio_config, &dsp_config, Arc::clone(&state))?;
     let out_sr = host.info.output_sample_rate;
 
-    println!("=== Amp-rs Phase 2: NAM + Cabinet IR Engine Running ===");
+    println!("=== Amp-rs CLI Mode: NAM + Cabinet IR Engine Running ===");
     println!(
         "  Input (ASIO)   : {} — Ch{} (index {} / {} total, {} Hz, {:?})",
         host.info.input_device_name,
@@ -254,22 +234,12 @@ fn main() -> Result<()> {
     match &host.info.dsp_summary.nam_model {
         Some(nam) => {
             let status = if cli.bypass_amp { "BYPASSED" } else { "ACTIVE" };
-            let resample_note = if nam.resampled {
-                format!(
-                    ", resampled -> {} Hz (+{} samples)",
-                    out_sr, nam.resampler_latency_samples
-                )
-            } else {
-                String::new()
-            };
             println!(
-                "  NAM Amp [{status}]: {} ({}, {} Hz{resample_note})",
+                "  NAM Amp [{status}]: {} ({}, {} Hz)",
                 nam.file_name, nam.architecture, nam.model_sample_rate
             );
         }
-        None => {
-            println!("  NAM Amp        : None (clean passthrough)");
-        }
+        None => println!("  NAM Amp        : None (clean passthrough)"),
     }
 
     match &host.info.dsp_summary.cab_ir {
@@ -281,9 +251,7 @@ fn main() -> Result<()> {
                 ir.file_name, ir.ir_samples, ir.sample_rate, ir.partition_size, ir_lat_ms
             );
         }
-        None => {
-            println!("  Cab IR         : None");
-        }
+        None => println!("  Cab IR         : None"),
     }
 
     println!(
@@ -293,7 +261,6 @@ fn main() -> Result<()> {
     );
     println!("Press Enter to stop...");
 
-    // Spawn a lightweight monitor thread on the non-audio side to report meters, xruns, and DSP timing.
     let monitor_state = Arc::clone(&state);
     let monitor_handle = std::thread::spawn(move || {
         while monitor_state.running.load(Ordering::Relaxed) {
@@ -329,7 +296,6 @@ fn main() -> Result<()> {
         }
     });
 
-    // Wait for Enter key to stop cleanly.
     let mut line = String::new();
     let _ = io::stdin().lock().read_line(&mut line);
 
@@ -337,16 +303,74 @@ fn main() -> Result<()> {
     drop(host);
     let _ = monitor_handle.join();
 
-    let final_stats = state.take_meter_snapshot();
-    info!(
-        in_cb = final_stats.input_callbacks,
-        out_cb = final_stats.output_callbacks,
-        overruns = final_stats.overruns,
-        underruns = final_stats.underruns,
-        input_errors = final_stats.input_errors,
-        output_errors = final_stats.output_errors,
-        "Audio engine stopped"
-    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = parse_args()?;
+
+    if cli.list_devices {
+        let asio_devices = list_asio_devices()?;
+        if asio_devices.is_empty() {
+            println!("No ASIO devices found.");
+        } else {
+            println!("Available ASIO devices:");
+            for (idx, name) in asio_devices.iter().enumerate() {
+                println!("  [{idx}] {name}");
+            }
+        }
+
+        let wasapi_devices = list_wasapi_output_devices()?;
+        println!("\nAvailable WASAPI output devices:");
+        for (idx, name) in wasapi_devices.iter().enumerate() {
+            println!("  [{idx}] {name}");
+        }
+        return Ok(());
+    }
+
+    if cli.cli_mode {
+        return run_cli_mode(cli);
+    }
+
+    let launch = GuiLaunchConfig {
+        asio: AsioConfig {
+            device_hint: cli.device_hint,
+            input_channel: cli.input_channel,
+            output_mode: cli.output_mode,
+            output_device_hint: cli.output_device_hint,
+        },
+        dsp: ProcessorConfig {
+            nam_path: cli.nam_path,
+            ir_path: cli.ir_path,
+            ir_partition_size: cli.ir_partition_size,
+            ir_normalize: cli.ir_normalize,
+        },
+        input_gain_db: cli.input_gain_db,
+        output_volume_db: cli.output_volume_db,
+        amp_bypass: cli.bypass_amp,
+        ir_bypass: cli.bypass_ir,
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Amp-rs — Guitar Amp Simulator")
+            .with_inner_size([680.0, 560.0])
+            .with_min_inner_size([560.0, 440.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Amp-rs",
+        options,
+        Box::new(move |cc| Ok(Box::new(AmpApp::new(cc, launch)))),
+    )
+    .map_err(|err| anyhow!("GUI runtime error: {err}"))?;
 
     Ok(())
 }
