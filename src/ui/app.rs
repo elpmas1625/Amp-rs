@@ -415,12 +415,7 @@ impl AmpApp {
 
         let snap = self.state.take_meter_snapshot();
 
-        let selected_in_peak = match self.asio_config.input_channel {
-            0 => snap.ch1_peak,
-            _ => snap.ch2_peak,
-        };
-
-        self.input_meter.update(selected_in_peak, dt, now);
+        self.input_meter.update(snap.selected_in_peak, dt, now);
         self.output_meter.update(snap.output_peak, dt, now);
 
         self.telemetry.overruns = snap.overruns;
@@ -663,10 +658,46 @@ impl AmpApp {
                         ui.end_row();
 
                         ui.label("Input Channel:");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.asio_config.input_channel, 0, "Ch 1 (Mic / Line)");
-                            ui.selectable_value(&mut self.asio_config.input_channel, 1, "Ch 2 (Guitar Hi-Z)");
-                        });
+                        let available_channels = self
+                            .host
+                            .as_ref()
+                            .map(|h| (h.info.input_channels as usize).max(2))
+                            .unwrap_or(2);
+                        let channel_label = |idx: usize| -> String {
+                            match idx {
+                                0 => "Ch 1 (Mic / Line)".to_string(),
+                                1 => "Ch 2 (Guitar Hi-Z · AG03/AG06)".to_string(),
+                                n => format!("Ch {}", n + 1),
+                            }
+                        };
+                        if available_channels <= 2 {
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut self.asio_config.input_channel,
+                                    0,
+                                    channel_label(0),
+                                );
+                                ui.selectable_value(
+                                    &mut self.asio_config.input_channel,
+                                    1,
+                                    channel_label(1),
+                                );
+                            });
+                        } else {
+                            let selected_text = channel_label(self.asio_config.input_channel);
+                            egui::ComboBox::from_id_salt("input_channel_combo")
+                                .selected_text(selected_text)
+                                .width(260.0)
+                                .show_ui(ui, |ui| {
+                                    for idx in 0..available_channels {
+                                        ui.selectable_value(
+                                            &mut self.asio_config.input_channel,
+                                            idx,
+                                            channel_label(idx),
+                                        );
+                                    }
+                                });
+                        }
                         ui.end_row();
 
                         ui.label("Output Mode:");
@@ -674,7 +705,7 @@ impl AmpApp {
                             ui.selectable_value(
                                 &mut self.asio_config.output_mode,
                                 OutputMode::Asio,
-                                "ASIO (AG03 - Lowest Latency)",
+                                "ASIO (AG03 / AG06 - Lowest Latency)",
                             );
                             ui.selectable_value(
                                 &mut self.asio_config.output_mode,

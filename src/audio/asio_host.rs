@@ -13,10 +13,10 @@ use crate::state::{
     DSP_QUEUE_CAPACITY, DspAudioHandle, DspCommand, DspUiHandle, SharedState, create_dsp_queues,
 };
 
-/// Default device name substring for YAMAHA AG03 ASIO driver.
+/// Default device name substring for YAMAHA AG03 / AG06 series ASIO driver.
 pub const DEFAULT_ASIO_DEVICE_HINT: &str = "Yamaha Steinberg USB ASIO";
 
-/// Default input channel index for YAMAHA AG03 Ch2 (GUITAR / Hi-Z, 0-based).
+/// Default input channel index for YAMAHA AG03 / AG06 Ch2 (GUITAR / Hi-Z, 0-based).
 pub const DEFAULT_INPUT_CHANNEL_INDEX: usize = 1;
 
 /// Fixed capacity of the lock-free audio ring buffer (in mono samples).
@@ -349,7 +349,7 @@ fn select_asio_device(host: &cpal::Host, hint: Option<&str>) -> Result<Device> {
         .ok_or_else(|| {
             anyhow!(
                 "No ASIO audio device found. Ensure Yamaha Steinberg USB Driver is installed \
-                 and your AG03 is connected."
+                 and your YAMAHA AG03 / AG06 series (or ASIO) interface is connected."
             )
         })
 }
@@ -403,6 +403,7 @@ where
                 // Real-time audio callback: zero allocations, zero locks, zero I/O.
                 let mut ch1_peak: f32 = 0.0;
                 let mut ch2_peak: f32 = 0.0;
+                let mut selected_peak: f32 = 0.0;
                 for frame in data.chunks_exact(channels) {
                     let s0: f32 = frame[0].to_sample::<f32>();
                     ch1_peak = ch1_peak.max(s0.abs());
@@ -412,11 +413,12 @@ where
                     }
 
                     let sample: f32 = frame[channel_index].to_sample::<f32>();
+                    selected_peak = selected_peak.max(sample.abs());
                     if producer.try_push(sample).is_err() {
                         state.record_overrun();
                     }
                 }
-                state.record_input_callback(ch1_peak, ch2_peak);
+                state.record_input_callback(ch1_peak, ch2_peak, selected_peak);
             },
             move |_err| {
                 err_state.record_input_error();

@@ -2,11 +2,11 @@
 
 Low-latency Pure Rust standalone guitar amp simulator for Windows (ASIO / WASAPI), powered by [NeuralAmpModeler-rs](https://crates.io/crates/NeuralAmpModeler-rs).
 
-Windows 環境（YAMAHA AG03 等の ASIO オーディオインターフェース）向けに、Pure Rust で構築した低遅延・スタンドアロン型のギターアンプシミュレータです。
+Windows 環境（YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 等の ASIO オーディオインターフェース）向けに、Pure Rust で構築した低遅延・スタンドアロン型のギターアンプシミュレータです。
 
 ## Features
 
-- **Low-Latency Audio I/O**: ASIO 入力（AG03 Ch2 Hi-Z 抽出）→ ASIO 出力、または無線ヘッドセット（Sony INZONE H9 等）向けの **ASIO 入力 → WASAPI 出力** ハイブリッドモードに対応。
+- **Low-Latency Audio I/O**: ASIO 入力（AG03 / AG06 シリーズ Ch2 Hi-Z 抽出、多チャンネル ASIO デバイスも動的チャンネル選択対応）→ ASIO 出力、または無線ヘッドセット（Sony INZONE H9 等）向けの **ASIO 入力 → WASAPI 出力** ハイブリッドモードに対応。
 - **Neural Amp Modeler (`.nam` / `.namb`)**: `NeuralAmpModeler-rs` によるリアルタイム推論（サンプルレート不一致時の自動リサンプリング対応）。
 - **Cabinet IR Convolution (`.wav`)**: UPOLS 方式による低遅延キャビネット IR 畳み込み。
 - **Lock-Free Real-Time Safe Architecture**:
@@ -40,7 +40,7 @@ Windows 環境（YAMAHA AG03 等の ASIO オーディオインターフェース
 | :--- | :--- |
 | `-l, --list-devices` | 利用可能な ASIO / WASAPI 出力デバイス一覧を表示 |
 | `-d, --device <NAME>` | ASIO 入力デバイス名の部分一致指定（既定: `Yamaha Steinberg USB ASIO`） |
-| `-c, --channel <NUM>` | 入力チャンネル番号（1始まり、既定: `2` = AG03 Ch2） |
+| `-c, --channel <NUM>` | 入力チャンネル番号（1始まり、既定: `2` = AG03 / AG06 Ch2） |
 | `-w, --wasapi-out` | Windows 既定の WASAPI デバイスへ出力 |
 | `-o, --output-device <NAME>` | 指定した WASAPI デバイスへ出力（`--wasapi-out` を自動有効化） |
 | `-n, --nam <PATH>` | 起動時に読み込む `.nam` / `.namb` モデル |
@@ -51,11 +51,12 @@ Windows 環境（YAMAHA AG03 等の ASIO オーディオインターフェース
 
 > **Note**: `.nam` モデルファイルや `.wav` キャビネット IR ファイルは同梱していません。[TONE3000](https://www.tone3000.com/) 等から好みのモデル・IR を入手して読み込んでください。
 
-### Hardware Setup Example (YAMAHA AG03)
+### Hardware Setup Example (YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2)
 
 1. [Yamaha Steinberg USB Driver](https://jp.yamaha.com/) をインストールし、コントロールパネルで **48 kHz / 64〜128 samples** に設定。
 2. ギターを **Ch2 (GUITAR)** に接続し、**GUITAR (Hi-Z)** スイッチを ON。
-3. **TO PC** スイッチを **`DRY CH 1-2G`** に設定。
+3. **TO PC**（初代 AG03 / AG06）または **STREAMING OUT**（AG03MK2 / AG06MK2）スイッチを **`DRY CH 1-2G`**（または **`DRY CH 1-2`**）に設定。
+4. AG03 / AG06 本体からモニターする場合は、本体側のダイレクトモニタリング（または内蔵 DSP エフェクト）を OFF にして PC からの処理音のみを聴く構成にします。
 
 ## Building from Source (Windows x86_64)
 

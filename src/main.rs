@@ -72,7 +72,7 @@ fn parse_args() -> Result<CliArgs> {
                     .ok_or_else(|| anyhow!("--channel requires a 1-based channel number"))?;
                 let ch_1based: usize = value.parse().map_err(|_| {
                     anyhow!(
-                        "Invalid channel number '{value}'; expected a positive integer (e.g. 2 for AG03 Ch2)"
+                        "Invalid channel number '{value}'; expected a positive integer (e.g. 2 for AG03/AG06 Ch2)"
                     )
                 })?;
                 if ch_1based == 0 {
@@ -142,7 +142,7 @@ fn parse_args() -> Result<CliArgs> {
                      \x20 -l, --list-devices          List available ASIO and WASAPI output devices and exit\n\n\
                      AUDIO I/O OPTIONS:\n\
                      \x20 -d, --device <NAME>         Substring of ASIO input device name (default: \"{DEFAULT_ASIO_DEVICE_HINT}\")\n\
-                     \x20 -c, --channel <NUM>         1-based input channel number (default: 2 for AG03 Ch2)\n\
+                     \x20 -c, --channel <NUM>         1-based input channel number (default: 2 for AG03/AG06 Ch2)\n\
                      \x20 -w, --wasapi-out            Output via Windows default WASAPI device (e.g. INZONE H9)\n\
                      \x20 -o, --output-device <NAME>  Output via matching WASAPI device (implies --wasapi-out)\n\n\
                      DSP / MODEL OPTIONS:\n\

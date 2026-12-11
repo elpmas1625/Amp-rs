@@ -104,6 +104,8 @@ pub struct SharedState {
     ch1_peak: AtomicF32,
     /// Peak absolute input amplitude on Ch2.
     ch2_peak: AtomicF32,
+    /// Peak absolute input amplitude on the currently selected input channel.
+    selected_in_peak: AtomicF32,
     /// Peak absolute output amplitude (post-limiter).
     output_peak: AtomicF32,
     /// Number of samples dropped in the input callback because the ring buffer was full.
@@ -140,6 +142,7 @@ impl SharedState {
             output_callbacks: AtomicU64::new(0),
             ch1_peak: AtomicF32::new(0.0),
             ch2_peak: AtomicF32::new(0.0),
+            selected_in_peak: AtomicF32::new(0.0),
             output_peak: AtomicF32::new(0.0),
             buffer_overruns: AtomicU64::new(0),
             buffer_underruns: AtomicU64::new(0),
@@ -195,10 +198,11 @@ impl SharedState {
     }
 
     #[inline]
-    pub fn record_input_callback(&self, ch1_peak: f32, ch2_peak: f32) {
+    pub fn record_input_callback(&self, ch1_peak: f32, ch2_peak: f32, selected_in_peak: f32) {
         self.input_callbacks.fetch_add(1, Ordering::Relaxed);
         update_atomic_peak(&self.ch1_peak, ch1_peak);
         update_atomic_peak(&self.ch2_peak, ch2_peak);
+        update_atomic_peak(&self.selected_in_peak, selected_in_peak);
     }
 
     #[inline]
@@ -256,6 +260,7 @@ impl SharedState {
             output_callbacks: self.output_callbacks.load(Ordering::Relaxed),
             ch1_peak: self.ch1_peak.swap(0.0, Ordering::Relaxed),
             ch2_peak: self.ch2_peak.swap(0.0, Ordering::Relaxed),
+            selected_in_peak: self.selected_in_peak.swap(0.0, Ordering::Relaxed),
             output_peak: self.output_peak.swap(0.0, Ordering::Relaxed),
             overruns: self.buffer_overruns.load(Ordering::Relaxed),
             underruns: self.buffer_underruns.load(Ordering::Relaxed),
@@ -281,6 +286,7 @@ pub struct StatsSnapshot {
     pub output_callbacks: u64,
     pub ch1_peak: f32,
     pub ch2_peak: f32,
+    pub selected_in_peak: f32,
     pub output_peak: f32,
     pub overruns: u64,
     pub underruns: u64,
