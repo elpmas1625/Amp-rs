@@ -5,6 +5,7 @@ edition = "2024"
 description = "Low-latency Pure Rust guitar amp simulator for Windows ASIO (YAMAHA AG03)"
 
 [dependencies]
+NeuralAmpModeler-rs = "4.0"
 anyhow = "1"
 cpal = { version = "0.18", features = ["asio"] }
 ringbuf = "0.6"

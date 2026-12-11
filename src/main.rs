@@ -3,6 +3,7 @@ mod dsp;
 mod state;
 
 use std::io::{self, BufRead};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use crate::audio::asio_host::{
     AsioConfig, AsioHost, DEFAULT_ASIO_DEVICE_HINT, DEFAULT_INPUT_CHANNEL_INDEX, OutputMode,
     list_asio_devices, list_wasapi_output_devices,
 };
+use crate::dsp::processor::{DEFAULT_IR_PARTITION_SIZE, ProcessorConfig};
 use crate::state::SharedState;
 
 struct CliArgs {
@@ -23,6 +25,14 @@ struct CliArgs {
     input_channel: usize,
     output_mode: OutputMode,
     output_device_hint: Option<String>,
+    nam_path: Option<PathBuf>,
+    ir_path: Option<PathBuf>,
+    input_gain_db: f32,
+    output_volume_db: f32,
+    bypass_amp: bool,
+    bypass_ir: bool,
+    ir_partition_size: usize,
+    ir_normalize: bool,
 }
 
 fn parse_args() -> Result<CliArgs> {
@@ -31,6 +41,14 @@ fn parse_args() -> Result<CliArgs> {
     let mut input_channel = DEFAULT_INPUT_CHANNEL_INDEX;
     let mut output_mode = OutputMode::Asio;
     let mut output_device_hint = None;
+    let mut nam_path = None;
+    let mut ir_path = None;
+    let mut input_gain_db: f32 = 0.0;
+    let mut output_volume_db: f32 = 0.0;
+    let mut bypass_amp = false;
+    let mut bypass_ir = false;
+    let mut ir_partition_size = DEFAULT_IR_PARTITION_SIZE;
+    let mut ir_normalize = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -47,7 +65,9 @@ fn parse_args() -> Result<CliArgs> {
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("--channel requires a 1-based channel number"))?;
                 let ch_1based: usize = value.parse().map_err(|_| {
-                    anyhow::anyhow!("Invalid channel number '{value}'; expected a positive integer (e.g. 2 for AG03 Ch2)")
+                    anyhow::anyhow!(
+                        "Invalid channel number '{value}'; expected a positive integer (e.g. 2 for AG03 Ch2)"
+                    )
                 })?;
                 if ch_1based == 0 {
                     anyhow::bail!("Channel number is 1-based (use 1 for Ch1, 2 for Ch2)");
@@ -64,17 +84,70 @@ fn parse_args() -> Result<CliArgs> {
                 output_mode = OutputMode::Wasapi;
                 output_device_hint = Some(value);
             }
+            "--nam" | "-n" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--nam requires a path to a .nam/.namb file"))?;
+                nam_path = Some(PathBuf::from(value));
+            }
+            "--ir" | "-i" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--ir requires a path to a .wav IR file"))?;
+                ir_path = Some(PathBuf::from(value));
+            }
+            "--input-gain" | "-g" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--input-gain requires a dB value (e.g. 6.0)"))?;
+                input_gain_db = value.parse().map_err(|_| {
+                    anyhow::anyhow!("Invalid --input-gain value '{value}'; expected a number in dB")
+                })?;
+            }
+            "--output-volume" | "-v" => {
+                let value = args.next().ok_or_else(|| {
+                    anyhow::anyhow!("--output-volume requires a dB value (e.g. -3.0)")
+                })?;
+                output_volume_db = value.parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "Invalid --output-volume value '{value}'; expected a number in dB"
+                    )
+                })?;
+            }
+            "--bypass-amp" => bypass_amp = true,
+            "--bypass-ir" => bypass_ir = true,
+            "--ir-partition" => {
+                let value = args.next().ok_or_else(|| {
+                    anyhow::anyhow!("--ir-partition requires a sample count (e.g. 64, 128, 256)")
+                })?;
+                ir_partition_size = value.parse().map_err(|_| {
+                    anyhow::anyhow!("Invalid --ir-partition value '{value}'; expected a positive integer")
+                })?;
+                if ir_partition_size < 16 {
+                    anyhow::bail!("--ir-partition must be at least 16 samples");
+                }
+            }
+            "--ir-normalize" => ir_normalize = true,
             "--help" | "-h" => {
                 println!(
-                    "amp-rs (Phase 1: ASIO Low-Latency Passthrough)\n\n\
+                    "amp-rs (Phase 2: NAM + Cabinet IR Real-Time Guitar Amp Simulator)\n\n\
                      USAGE:\n\
                      \x20 amp-rs [OPTIONS]\n\n\
-                     OPTIONS:\n\
+                     AUDIO I/O OPTIONS:\n\
                      \x20 -l, --list-devices          List available ASIO and WASAPI output devices and exit\n\
                      \x20 -d, --device <NAME>         Substring of ASIO input device name (default: \"{DEFAULT_ASIO_DEVICE_HINT}\")\n\
                      \x20 -c, --channel <NUM>         1-based input channel number (default: 2 for AG03 Ch2)\n\
                      \x20 -w, --wasapi-out            Output via Windows default WASAPI device (e.g. INZONE H9)\n\
-                     \x20 -o, --output-device <NAME>  Output via matching WASAPI device (implies --wasapi-out)\n\
+                     \x20 -o, --output-device <NAME>  Output via matching WASAPI device (implies --wasapi-out)\n\n\
+                     DSP / MODEL OPTIONS:\n\
+                     \x20 -n, --nam <PATH>            Path to a .nam or .namb Neural Amp Modeler file\n\
+                     \x20 -i, --ir <PATH>             Path to a mono .wav speaker cabinet IR file\n\
+                     \x20 -g, --input-gain <DB>       Input gain in dB (default: 0.0, range: -48..+48)\n\
+                     \x20 -v, --output-volume <DB>    Output volume in dB (default: 0.0, range: -60..+24)\n\
+                     \x20     --bypass-amp            Bypass the NAM amp model\n\
+                     \x20     --bypass-ir             Bypass the cabinet IR convolution\n\
+                     \x20     --ir-partition <N>      UPOLS IR partition size in samples (default: {DEFAULT_IR_PARTITION_SIZE})\n\
+                     \x20     --ir-normalize          Peak-normalize loaded IR to 1.0 (default: off)\n\
                      \x20 -h, --help                  Print this help message"
                 );
                 std::process::exit(0);
@@ -91,6 +164,14 @@ fn parse_args() -> Result<CliArgs> {
         input_channel,
         output_mode,
         output_device_hint,
+        nam_path,
+        ir_path,
+        input_gain_db,
+        output_volume_db,
+        bypass_amp,
+        bypass_ir,
+        ir_partition_size,
+        ir_normalize,
     })
 }
 
@@ -123,6 +204,11 @@ fn main() -> Result<()> {
     }
 
     let state = Arc::new(SharedState::new());
+    state.set_input_gain_db(cli.input_gain_db);
+    state.set_output_volume_db(cli.output_volume_db);
+    state.set_amp_bypass(cli.bypass_amp);
+    state.set_ir_bypass(cli.bypass_ir);
+
     let asio_config = AsioConfig {
         device_hint: cli.device_hint,
         input_channel: cli.input_channel,
@@ -130,9 +216,17 @@ fn main() -> Result<()> {
         output_device_hint: cli.output_device_hint,
     };
 
-    let host = AsioHost::start(&asio_config, Arc::clone(&state))?;
+    let dsp_config = ProcessorConfig {
+        nam_path: cli.nam_path,
+        ir_path: cli.ir_path,
+        ir_partition_size: cli.ir_partition_size,
+        ir_normalize: cli.ir_normalize,
+    };
 
-    println!("=== Amp-rs Phase 1: Audio Passthrough Running ===");
+    let host = AsioHost::start(&asio_config, &dsp_config, Arc::clone(&state))?;
+    let out_sr = host.info.output_sample_rate;
+
+    println!("=== Amp-rs Phase 2: NAM + Cabinet IR Engine Running ===");
     println!(
         "  Input (ASIO)   : {} — Ch{} (index {} / {} total, {} Hz, {:?})",
         host.info.input_device_name,
@@ -143,33 +237,89 @@ fn main() -> Result<()> {
         host.info.input_format
     );
     println!(
-        "  Output ({:?}) : {} — {} ch Dual-Mono ({} Hz, {:?})",
+        "  Output ({:?}) : {} — {} ch Front-L/R Stereo ({} Hz, {:?})",
         host.info.output_mode,
         host.info.output_device_name,
         host.info.output_channels,
-        host.info.output_sample_rate,
+        out_sr,
         host.info.output_format
     );
     if let Some(frames) = host.info.actual_buffer_frames {
-        let one_way_ms = (frames as f64 / host.info.output_sample_rate as f64) * 1000.0;
+        let one_way_ms = (frames as f64 / out_sr as f64) * 1000.0;
         println!("  Output Buffer  : {frames} samples (~{one_way_ms:.2} ms)");
     } else {
         println!("  Output Buffer  : {:?}", host.info.buffer_size);
     }
+
+    match &host.info.dsp_summary.nam_model {
+        Some(nam) => {
+            let status = if cli.bypass_amp { "BYPASSED" } else { "ACTIVE" };
+            let resample_note = if nam.resampled {
+                format!(
+                    ", resampled -> {} Hz (+{} samples)",
+                    out_sr, nam.resampler_latency_samples
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "  NAM Amp [{status}]: {} ({}, {} Hz{resample_note})",
+                nam.file_name, nam.architecture, nam.model_sample_rate
+            );
+        }
+        None => {
+            println!("  NAM Amp        : None (clean passthrough)");
+        }
+    }
+
+    match &host.info.dsp_summary.cab_ir {
+        Some(ir) => {
+            let status = if cli.bypass_ir { "BYPASSED" } else { "ACTIVE" };
+            let ir_lat_ms = (ir.latency_samples as f64 / out_sr as f64) * 1000.0;
+            println!(
+                "  Cab IR  [{status}]: {} ({} samples @ {} Hz, partition={}, latency={:.2} ms)",
+                ir.file_name, ir.ir_samples, ir.sample_rate, ir.partition_size, ir_lat_ms
+            );
+        }
+        None => {
+            println!("  Cab IR         : None");
+        }
+    }
+
+    println!(
+        "  Gain Staging   : Input {:+.1} dB | Output {:+.1} dB",
+        state.input_gain_db(),
+        state.output_volume_db()
+    );
     println!("Press Enter to stop...");
 
-    // Spawn a lightweight monitor thread on the non-audio side to report meters and xruns.
+    // Spawn a lightweight monitor thread on the non-audio side to report meters, xruns, and DSP timing.
     let monitor_state = Arc::clone(&state);
     let monitor_handle = std::thread::spawn(move || {
         while monitor_state.running.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_secs(1));
             let s = monitor_state.take_meter_snapshot();
+            let budget_us = if s.block_frames > 0 && out_sr > 0 {
+                (s.block_frames as f64 / out_sr as f64) * 1_000_000.0
+            } else {
+                0.0
+            };
+            let cpu_pct = if budget_us > 0.0 {
+                (s.dsp_avg_us / budget_us) * 100.0
+            } else {
+                0.0
+            };
             info!(
                 in_cb = s.input_callbacks,
                 out_cb = s.output_callbacks,
                 ch1_peak = format_args!("{:.4}", s.ch1_peak),
                 ch2_peak = format_args!("{:.4}", s.ch2_peak),
                 out_peak = format_args!("{:.4}", s.output_peak),
+                block = s.block_frames,
+                dsp_avg_us = format_args!("{:.1}", s.dsp_avg_us),
+                dsp_max_us = s.dsp_max_us,
+                budget_us = format_args!("{:.0}", budget_us),
+                cpu_pct = format_args!("{:.1}%", cpu_pct),
                 overruns = s.overruns,
                 underruns = s.underruns,
                 in_err = s.input_errors,
@@ -195,7 +345,7 @@ fn main() -> Result<()> {
         underruns = final_stats.underruns,
         input_errors = final_stats.input_errors,
         output_errors = final_stats.output_errors,
-        "ASIO passthrough stopped"
+        "Audio engine stopped"
     );
 
     Ok(())

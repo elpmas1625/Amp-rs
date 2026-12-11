@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -7,7 +8,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tracing::{info, warn};
 
-use crate::dsp::processor::Processor;
+use crate::dsp::processor::{DspParams, Processor, ProcessorConfig, ProcessorSummary};
 use crate::state::SharedState;
 
 /// Default device name substring for YAMAHA AG03 ASIO driver.
@@ -19,6 +20,9 @@ pub const DEFAULT_INPUT_CHANNEL_INDEX: usize = 1;
 /// Fixed capacity of the lock-free audio ring buffer (in mono samples).
 /// Pre-allocated once before streams start; never resized on the audio thread.
 const AUDIO_RING_BUFFER_CAPACITY: usize = 4096;
+
+/// Pre-allocated mono scratch buffer capacity for block-based DSP inside the output callback.
+const OUTPUT_MONO_SCRATCH_CAPACITY: usize = 4096;
 
 /// Output backend selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,6 +75,8 @@ pub struct ActiveStreamInfo {
     pub buffer_size: BufferSize,
     /// Actual hardware buffer size in frames reported by the output driver, if available.
     pub actual_buffer_frames: Option<u32>,
+    /// Summary of loaded NAM model and cabinet IR stages.
+    pub dsp_summary: ProcessorSummary,
 }
 
 /// Owns the running ASIO input and output streams.
@@ -117,8 +123,13 @@ pub fn list_wasapi_output_devices() -> Result<Vec<String>> {
 
 impl AsioHost {
     /// Initializes the ASIO input stream and either ASIO (same device) or WASAPI output stream,
-    /// wires up the lock-free ring buffer, and starts both streams.
-    pub fn start(config: &AsioConfig, state: Arc<SharedState>) -> Result<Self> {
+    /// loads the configured NAM/IR DSP pipeline off-RT, wires up the lock-free ring buffer,
+    /// and starts both streams.
+    pub fn start(
+        config: &AsioConfig,
+        dsp_config: &ProcessorConfig,
+        state: Arc<SharedState>,
+    ) -> Result<Self> {
         let asio_host = cpal::host_from_id(cpal::HostId::Asio)
             .context("Failed to initialize CPAL ASIO host")?;
 
@@ -213,7 +224,9 @@ impl AsioHost {
             OutputMode::Wasapi => Some((1536usize, 576usize)),
         };
 
-        let processor = Processor::new();
+        // Build and prewarm the DSP pipeline off the audio thread at the active output sample rate.
+        let processor = Processor::build(dsp_config, out_config.sample_rate)?;
+        let dsp_summary = processor.summary().clone();
         let output_stream = build_output_stream(
             out_device_ref,
             out_config,
@@ -246,6 +259,7 @@ impl AsioHost {
             output_format: out_format,
             buffer_size: out_config.buffer_size,
             actual_buffer_frames,
+            dsp_summary,
         };
 
         info!(
@@ -462,12 +476,16 @@ where
 {
     let channels = config.channels as usize;
     let err_state = Arc::clone(&state);
+    let mut mono_buf = vec![0.0_f32; OUTPUT_MONO_SCRATCH_CAPACITY];
 
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
                 // Real-time audio callback: zero allocations, zero locks, zero I/O.
+                let start = Instant::now();
+                let zero_sample = T::from_sample(0.0_f32);
+
                 if let Some((high_water, target)) = drift_bounds {
                     let occupied = consumer.occupied_len();
                     if occupied > high_water {
@@ -475,26 +493,53 @@ where
                     }
                 }
 
+                let params = DspParams {
+                    input_gain_db: state.input_gain_db(),
+                    output_volume_db: state.output_volume_db(),
+                    amp_bypass: state.amp_bypass(),
+                    ir_bypass: state.ir_bypass(),
+                };
+
+                let total_frames = data.len() / channels;
                 let mut out_peak: f32 = 0.0;
-                for frame in data.chunks_exact_mut(channels) {
-                    let input_sample = match consumer.try_pop() {
-                        Some(s) => s,
-                        None => {
-                            state.record_underrun();
-                            0.0
+                let max_chunk_samples = OUTPUT_MONO_SCRATCH_CAPACITY * channels;
+
+                for chunk in data.chunks_mut(max_chunk_samples) {
+                    let frames = chunk.len() / channels;
+                    let mono = &mut mono_buf[..frames];
+
+                    for slot in mono.iter_mut() {
+                        *slot = match consumer.try_pop() {
+                            Some(s) => s,
+                            None => {
+                                state.record_underrun();
+                                0.0
+                            }
+                        };
+                    }
+
+                    processor.process_block(mono, &params);
+
+                    for (frame, &processed) in chunk.chunks_exact_mut(channels).zip(mono.iter()) {
+                        out_peak = out_peak.max(processed.abs());
+                        let out_sample = T::from_sample(processed);
+
+                        // Dual-mono on front L/R (ch0/ch1); silence surround channels (ch2+)
+                        // so 8ch virtual-surround WASAPI devices (e.g. INZONE H9 Game) stay clean stereo.
+                        if channels == 1 {
+                            frame[0] = out_sample;
+                        } else {
+                            frame[0] = out_sample;
+                            frame[1] = out_sample;
+                            for extra in &mut frame[2..] {
+                                *extra = zero_sample;
+                            }
                         }
-                    };
-
-                    let processed = processor.process_sample(input_sample);
-                    out_peak = out_peak.max(processed.abs());
-                    let out_sample = T::from_sample(processed);
-
-                    // Dual-mono output: write mono signal to all output channels (L/R).
-                    for slot in frame.iter_mut() {
-                        *slot = out_sample;
                     }
                 }
-                state.record_output_callback(out_peak);
+
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                state.record_output_callback(out_peak, elapsed_us, total_frames);
             },
             move |_err| {
                 err_state.record_output_error();
