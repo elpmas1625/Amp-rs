@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Sense, Stroke, Vec2};
+use eframe::egui;
 use tracing::{error, info, warn};
 
 use crate::audio::asio_host::{
@@ -19,6 +19,17 @@ use crate::dsp::processor::{
 use crate::dsp::tuner::{GuitarTuner, TunerReading};
 use crate::preset::{PRESET_FORMAT_VERSION, PedalPresetSlot, Preset};
 use crate::state::{DspCommand, SharedState};
+use crate::ui::theme::configure_visuals_and_fonts;
+
+/// Active tab inside the collapsible Optional FX & Tools rack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OptionalTab {
+    Pedals,
+    GateEq,
+    Spatial,
+    Tuner,
+    All,
+}
 
 /// Initial configuration passed from CLI arguments and saved settings into the GUI application.
 #[derive(Debug, Clone)]
@@ -51,18 +62,18 @@ enum LoadResult {
 
 /// Entry discovered in the user's pedal/effector library folder.
 #[derive(Debug, Clone)]
-struct PedalLibraryEntry {
-    display_name: String,
-    path: PathBuf,
+pub(super) struct PedalLibraryEntry {
+    pub(super) display_name: String,
+    pub(super) path: PathBuf,
 }
 
 /// Smoothed peak meter with peak-hold and latched clip indicator.
 #[derive(Debug, Clone)]
-struct MeterState {
-    display_linear: f32,
-    peak_hold_linear: f32,
+pub(super) struct MeterState {
+    pub(super) display_linear: f32,
+    pub(super) peak_hold_linear: f32,
     peak_hold_time: Instant,
-    clipped: bool,
+    pub(super) clipped: bool,
     clip_time: Option<Instant>,
     clip_threshold: f32,
 }
@@ -115,7 +126,7 @@ impl MeterState {
         }
     }
 
-    fn clear_clip(&mut self) {
+    pub(super) fn clear_clip(&mut self) {
         self.clipped = false;
         self.clip_time = None;
     }
@@ -129,13 +140,13 @@ impl MeterState {
 
 /// Smoothed telemetry shown in the status header so numbers don't flicker at 60 FPS.
 #[derive(Debug, Clone, Default)]
-struct TelemetryDisplay {
-    dsp_avg_us: f64,
-    dsp_max_us: u64,
-    cpu_pct: f64,
-    block_frames: u32,
-    overruns: u64,
-    underruns: u64,
+pub(super) struct TelemetryDisplay {
+    pub(super) dsp_avg_us: f64,
+    pub(super) dsp_max_us: u64,
+    pub(super) cpu_pct: f64,
+    pub(super) block_frames: u32,
+    pub(super) overruns: u64,
+    pub(super) underruns: u64,
     stream_errors: u64,
     // Accumulators for the current ~250 ms display window
     acc_avg_sum: f64,
@@ -144,66 +155,70 @@ struct TelemetryDisplay {
 }
 
 pub struct AmpApp {
-    state: Arc<SharedState>,
-    host: Option<AsioHost>,
+    pub(super) state: Arc<SharedState>,
+    pub(super) host: Option<AsioHost>,
 
     // Audio I/O configuration & device lists
-    asio_config: AsioConfig,
-    dsp_config: ProcessorConfig,
-    asio_devices: Vec<String>,
-    wasapi_devices: Vec<String>,
-    audio_error: Option<String>,
-    show_io_settings: bool,
+    pub(super) asio_config: AsioConfig,
+    pub(super) dsp_config: ProcessorConfig,
+    pub(super) asio_devices: Vec<String>,
+    pub(super) wasapi_devices: Vec<String>,
+    pub(super) audio_error: Option<String>,
+    pub(super) show_io_settings: bool,
 
     // Cached DSP parameter values synced to SharedState atomics
-    input_gain_db: f32,
-    output_volume_db: f32,
-    amp_bypass: bool,
-    ir_bypass: bool,
+    pub(super) input_gain_db: f32,
+    pub(super) output_volume_db: f32,
+    pub(super) amp_bypass: bool,
+    pub(super) ir_bypass: bool,
 
     // Phase 4 Effects state
-    gate: NoiseGateParams,
-    eq: EqParams,
-    delay: DelayParams,
-    reverb: ReverbParams,
+    pub(super) gate: NoiseGateParams,
+    pub(super) eq: EqParams,
+    pub(super) delay: DelayParams,
+    pub(super) reverb: ReverbParams,
 
     // Phase 4 Tuner state
-    show_tuner: bool,
-    tuner: GuitarTuner,
+    pub(super) show_tuner: bool,
+    pub(super) tuner: GuitarTuner,
     tuner_scratch: Vec<f32>,
-    tuner_reading: Option<TunerReading>,
+    pub(super) tuner_reading: Option<TunerReading>,
     last_tuner_detect: Instant,
     last_tuner_reading_time: Option<Instant>,
 
     // Phase 4 Preset state
-    active_preset_name: Option<String>,
-    preset_status: Option<String>,
+    pub(super) active_preset_name: Option<String>,
+    pub(super) preset_status: Option<String>,
 
     // Phase 5 External Pedal / Effector state
-    pedals: [PedalSlotParams; MAX_PEDAL_SLOTS],
-    pedal_summaries: [Option<NamModelSummary>; MAX_PEDAL_SLOTS],
-    loading_pedals: [bool; MAX_PEDAL_SLOTS],
-    selected_pedal_slot: usize,
-    pedal_folder: Option<PathBuf>,
-    pedal_library: Vec<PedalLibraryEntry>,
-    pedal_filter: String,
-    show_pedal_library: bool,
+    pub(super) pedals: [PedalSlotParams; MAX_PEDAL_SLOTS],
+    pub(super) pedal_summaries: [Option<NamModelSummary>; MAX_PEDAL_SLOTS],
+    pub(super) loading_pedals: [bool; MAX_PEDAL_SLOTS],
+    pub(super) selected_pedal_slot: usize,
+    pub(super) pedal_folder: Option<PathBuf>,
+    pub(super) pedal_library: Vec<PedalLibraryEntry>,
+    pub(super) pedal_filter: String,
+    pub(super) show_pedal_library: bool,
 
     // Active model / IR metadata & async loading state
-    nam_summary: Option<NamModelSummary>,
-    cab_summary: Option<CabIrSummary>,
-    loading_nam: bool,
-    loading_cab: bool,
-    load_error: Option<String>,
+    pub(super) nam_summary: Option<NamModelSummary>,
+    pub(super) cab_summary: Option<CabIrSummary>,
+    pub(super) loading_nam: bool,
+    pub(super) loading_cab: bool,
+    pub(super) load_error: Option<String>,
     load_tx: Sender<LoadResult>,
     load_rx: Receiver<LoadResult>,
 
     // Real-time meters & telemetry
-    input_meter: MeterState,
-    output_meter: MeterState,
-    telemetry: TelemetryDisplay,
+    pub(super) input_meter: MeterState,
+    pub(super) output_meter: MeterState,
+    pub(super) telemetry: TelemetryDisplay,
     last_frame: Instant,
     last_telemetry_flush: Instant,
+
+    // Optional FX & Tools collapsible drawer state
+    pub(super) show_optional_fx: bool,
+    pub(super) optional_tab: OptionalTab,
 
     // Persistent config auto-save & startup fallback notices
     config_path: Option<PathBuf>,
@@ -211,7 +226,7 @@ pub struct AmpApp {
     last_saved_config: AppConfig,
     pending_config_save_since: Option<Instant>,
     last_config_check: Instant,
-    startup_warnings: Vec<String>,
+    pub(super) startup_warnings: Vec<String>,
 }
 
 impl AmpApp {
@@ -266,7 +281,7 @@ impl AmpApp {
             {
                 warn!(slot = idx + 1, path = %p.display(), "Initial pedal path does not exist; skipping");
                 startup_warnings.push(format!(
-                    "Pedal {} file not found ('{}') — skipped.",
+                    "Pedal {} file not found ('{}') 窶・skipped.",
                     idx + 1,
                     p.display()
                 ));
@@ -278,7 +293,7 @@ impl AmpApp {
         {
             warn!(path = %p.display(), "Initial NAM path does not exist; skipping");
             startup_warnings.push(format!(
-                "NAM amp file not found ('{}') — skipped.",
+                "NAM amp file not found ('{}') 窶・skipped.",
                 p.display()
             ));
             dsp_config.nam_path = None;
@@ -288,7 +303,7 @@ impl AmpApp {
         {
             warn!(path = %p.display(), "Initial IR path does not exist; skipping");
             startup_warnings.push(format!(
-                "Cabinet IR file not found ('{}') — skipped.",
+                "Cabinet IR file not found ('{}') 窶・skipped.",
                 p.display()
             ));
             dsp_config.ir_path = None;
@@ -299,7 +314,7 @@ impl AmpApp {
             Some(p) => {
                 warn!(path = %p.display(), "Saved pedal folder does not exist; falling back to default");
                 startup_warnings.push(format!(
-                    "Saved pedal folder not found ('{}') — using default.",
+                    "Saved pedal folder not found ('{}') 窶・using default.",
                     p.display()
                 ));
                 Self::default_pedal_dir()
@@ -365,6 +380,8 @@ impl AmpApp {
             telemetry: TelemetryDisplay::default(),
             last_frame: now,
             last_telemetry_flush: now,
+            show_optional_fx: launch.ui.show_optional_fx,
+            optional_tab: OptionalTab::GateEq,
             config_path: launch.config_path,
             window_size: launch.ui.sanitized_window_size(),
             last_saved_config: AppConfig::default(),
@@ -425,6 +442,7 @@ impl AmpApp {
                 show_tuner: self.show_tuner,
                 show_io_settings: self.show_io_settings,
                 show_pedal_library: Some(self.show_pedal_library),
+                show_optional_fx: self.show_optional_fx,
             },
         }
     }
@@ -472,7 +490,7 @@ impl AmpApp {
         }
     }
 
-    fn reset_to_defaults(&mut self) {
+    pub(super) fn reset_to_defaults(&mut self) {
         let defaults = AppConfig::default();
         self.asio_config = AsioConfig::from(&defaults.audio);
         self.dsp_config.ir_partition_size = defaults.ir_partition_size;
@@ -482,6 +500,7 @@ impl AmpApp {
         self.rescan_pedal_folder();
         self.show_pedal_library = !self.pedal_library.is_empty();
         self.show_tuner = false;
+        self.show_optional_fx = false;
         self.state.set_tuner_enabled(false);
         self.tuner.clear();
         self.tuner_reading = None;
@@ -570,7 +589,7 @@ impl AmpApp {
         }
     }
 
-    fn save_preset_dialog(&mut self) {
+    pub(super) fn save_preset_dialog(&mut self) {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Save Amp-rs Preset")
             .add_filter("Amp-rs Preset (JSON)", &["json"])
@@ -601,7 +620,7 @@ impl AmpApp {
         }
     }
 
-    fn load_preset_dialog(&mut self) {
+    pub(super) fn load_preset_dialog(&mut self) {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Load Amp-rs Preset")
             .add_filter("Amp-rs Preset (JSON)", &["json"]);
@@ -708,12 +727,12 @@ impl AmpApp {
         }
     }
 
-    fn refresh_device_lists(&mut self) {
+    pub(super) fn refresh_device_lists(&mut self) {
         self.asio_devices = list_asio_devices().unwrap_or_default();
         self.wasapi_devices = list_wasapi_output_devices().unwrap_or_default();
     }
 
-    fn stop_audio_engine(&mut self) {
+    pub(super) fn stop_audio_engine(&mut self) {
         if let Some(mut host) = self.host.take() {
             host.drain_dsp_trash();
             drop(host);
@@ -723,7 +742,7 @@ impl AmpApp {
         self.output_meter.reset();
     }
 
-    fn start_audio_engine(&mut self) {
+    pub(super) fn start_audio_engine(&mut self) {
         self.stop_audio_engine();
         self.state.reset_counters();
         self.audio_error = None;
@@ -744,7 +763,7 @@ impl AmpApp {
         }
     }
 
-    fn active_sample_rate(&self) -> u32 {
+    pub(super) fn active_sample_rate(&self) -> u32 {
         self.host
             .as_ref()
             .map(|h| h.info.output_sample_rate)
@@ -769,9 +788,9 @@ impl AmpApp {
         }
     }
 
-    fn pick_pedal_folder(&mut self) {
-        let mut dialog = rfd::FileDialog::new()
-            .set_title("Select Pedal / Effector Folder (.nam / .namb)");
+    pub(super) fn pick_pedal_folder(&mut self) {
+        let mut dialog =
+            rfd::FileDialog::new().set_title("Select Pedal / Effector Folder (.nam / .namb)");
         if let Some(dir) = self
             .pedal_folder
             .clone()
@@ -789,7 +808,7 @@ impl AmpApp {
         self.show_pedal_library = true;
     }
 
-    fn rescan_pedal_folder(&mut self) {
+    pub(super) fn rescan_pedal_folder(&mut self) {
         if let Some(ref dir) = self.pedal_folder {
             self.pedal_library = scan_pedal_folder(dir);
         } else {
@@ -797,12 +816,15 @@ impl AmpApp {
         }
     }
 
-    fn pick_and_load_pedal(&mut self, slot: usize) {
+    pub(super) fn pick_and_load_pedal(&mut self, slot: usize) {
         if slot >= MAX_PEDAL_SLOTS {
             return;
         }
         let mut dialog = rfd::FileDialog::new()
-            .set_title(format!("Select Pedal / Effector (.nam / .namb) for Slot {}", slot + 1))
+            .set_title(format!(
+                "Select Pedal / Effector (.nam / .namb) for Slot {}",
+                slot + 1
+            ))
             .add_filter("NAM Pedal Model", &["nam", "namb"]);
 
         if let Some(dir) = self.dsp_config.pedal_paths[slot]
@@ -824,7 +846,7 @@ impl AmpApp {
         self.spawn_load_pedal(slot, path);
     }
 
-    fn spawn_load_pedal(&mut self, slot: usize, path: PathBuf) {
+    pub(super) fn spawn_load_pedal(&mut self, slot: usize, path: PathBuf) {
         if slot >= MAX_PEDAL_SLOTS {
             return;
         }
@@ -843,7 +865,7 @@ impl AmpApp {
         });
     }
 
-    fn clear_pedal(&mut self, slot: usize) {
+    pub(super) fn clear_pedal(&mut self, slot: usize) {
         if slot >= MAX_PEDAL_SLOTS {
             return;
         }
@@ -857,12 +879,15 @@ impl AmpApp {
                 .send_dsp_command(DspCommand::SetPedal { slot, stage: None })
                 .is_err()
         {
-            warn!(slot = slot + 1, "DSP command queue full while clearing pedal");
+            warn!(
+                slot = slot + 1,
+                "DSP command queue full while clearing pedal"
+            );
             self.load_error = Some("DSP command queue is busy; try again.".to_string());
         }
     }
 
-    fn swap_pedal_slots(&mut self, a: usize, b: usize) {
+    pub(super) fn swap_pedal_slots(&mut self, a: usize, b: usize) {
         if a >= MAX_PEDAL_SLOTS || b >= MAX_PEDAL_SLOTS || a == b {
             return;
         }
@@ -873,7 +898,8 @@ impl AmpApp {
 
         for idx in [a, b] {
             self.state.set_pedal_enabled(idx, self.pedals[idx].enabled);
-            self.state.set_pedal_level_db(idx, self.pedals[idx].level_db);
+            self.state
+                .set_pedal_level_db(idx, self.pedals[idx].level_db);
             self.state.set_pedal_mix(idx, self.pedals[idx].mix);
         }
 
@@ -891,7 +917,7 @@ impl AmpApp {
         }
     }
 
-    fn pick_and_load_nam(&mut self) {
+    pub(super) fn pick_and_load_nam(&mut self) {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Select Neural Amp Modeler (.nam / .namb) file")
             .add_filter("NAM Model", &["nam", "namb"]);
@@ -927,7 +953,7 @@ impl AmpApp {
         });
     }
 
-    fn clear_nam(&mut self) {
+    pub(super) fn clear_nam(&mut self) {
         self.dsp_config.nam_path = None;
         self.nam_summary = None;
         self.loading_nam = false;
@@ -941,7 +967,7 @@ impl AmpApp {
         }
     }
 
-    fn pick_and_load_cab(&mut self) {
+    pub(super) fn pick_and_load_cab(&mut self) {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Select Cabinet Impulse Response (.wav) file")
             .add_filter("WAV Impulse Response", &["wav", "WAV"]);
@@ -979,7 +1005,7 @@ impl AmpApp {
         });
     }
 
-    fn clear_cab(&mut self) {
+    pub(super) fn clear_cab(&mut self) {
         self.dsp_config.ir_path = None;
         self.cab_summary = None;
         self.loading_cab = false;
@@ -1004,10 +1030,13 @@ impl AmpApp {
                             self.nam_summary = Some(summary);
                             self.load_error = None;
                             if let Some(ref mut host) = self.host {
-                                if let Err(cmd) = host.send_dsp_command(DspCommand::SetNam(Some(stage))) {
+                                if let Err(cmd) =
+                                    host.send_dsp_command(DspCommand::SetNam(Some(stage)))
+                                {
                                     drop(cmd);
                                     self.load_error = Some(
-                                        "Audio thread queue full; could not swap NAM model.".to_string(),
+                                        "Audio thread queue full; could not swap NAM model."
+                                            .to_string(),
                                     );
                                 }
                             } else {
@@ -1029,10 +1058,13 @@ impl AmpApp {
                             self.cab_summary = Some(summary);
                             self.load_error = None;
                             if let Some(ref mut host) = self.host {
-                                if let Err(cmd) = host.send_dsp_command(DspCommand::SetCab(Some(stage))) {
+                                if let Err(cmd) =
+                                    host.send_dsp_command(DspCommand::SetCab(Some(stage)))
+                                {
                                     drop(cmd);
                                     self.load_error = Some(
-                                        "Audio thread queue full; could not swap Cabinet IR.".to_string(),
+                                        "Audio thread queue full; could not swap Cabinet IR."
+                                            .to_string(),
                                     );
                                 }
                             } else {
@@ -1074,10 +1106,8 @@ impl AmpApp {
                             }
                             Err(err) => {
                                 error!(slot = slot + 1, error = %err, "Failed to load pedal model");
-                                self.load_error = Some(format!(
-                                    "Pedal Slot {} load failed: {err:#}",
-                                    slot + 1
-                                ));
+                                self.load_error =
+                                    Some(format!("Pedal Slot {} load failed: {err:#}", slot + 1));
                             }
                         }
                     }
@@ -1088,7 +1118,10 @@ impl AmpApp {
 
     fn update_meters_and_telemetry(&mut self) {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.1);
+        let dt = now
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.001, 0.1);
         self.last_frame = now;
 
         let snap = self.state.take_meter_snapshot();
@@ -1170,1307 +1203,6 @@ impl AmpApp {
             }
         }
     }
-
-    fn render_header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new("Amp-rs").strong().size(20.0));
-            let subtitle = if let Some(ref name) = self.active_preset_name {
-                format!("Preset: {name}")
-            } else {
-                "Pedals · NAM · Cab IR · FX · Tuner".to_string()
-            };
-            ui.label(
-                RichText::new(subtitle)
-                    .color(Color32::from_gray(155))
-                    .size(12.0),
-            );
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let io_label = if self.show_io_settings {
-                    "Audio I/O ▲"
-                } else {
-                    "Audio I/O ▼"
-                };
-                if ui.button(io_label).clicked() {
-                    self.show_io_settings = !self.show_io_settings;
-                    if self.show_io_settings {
-                        self.refresh_device_lists();
-                    }
-                }
-
-                let tuner_btn = egui::Button::new(
-                    RichText::new(if self.show_tuner { "Tuner ON" } else { "Tuner" }).color(
-                        if self.show_tuner {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_gray(220)
-                        },
-                    ),
-                )
-                .fill(if self.show_tuner {
-                    Color32::from_rgb(45, 110, 175)
-                } else {
-                    ui.visuals().widgets.inactive.weak_bg_fill
-                });
-                if ui.add(tuner_btn).clicked() {
-                    self.show_tuner = !self.show_tuner;
-                    self.state.set_tuner_enabled(self.show_tuner);
-                    if !self.show_tuner {
-                        self.tuner.clear();
-                        self.tuner_reading = None;
-                    }
-                }
-
-                if ui.button("Save Preset").clicked() {
-                    self.save_preset_dialog();
-                }
-                if ui.button("Load Preset").clicked() {
-                    self.load_preset_dialog();
-                }
-
-                if self.host.is_some() {
-                    if ui.button("Stop").clicked() {
-                        self.stop_audio_engine();
-                    }
-                    status_pill(ui, "RUNNING", Color32::from_rgb(34, 139, 74));
-                } else {
-                    if ui.button("Start Audio").clicked() {
-                        self.start_audio_engine();
-                    }
-                    status_pill(ui, "STOPPED", Color32::from_rgb(170, 60, 60));
-                }
-            });
-        });
-
-        if let Some(ref msg) = self.preset_status {
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(msg)
-                    .size(11.5)
-                    .color(Color32::from_rgb(120, 200, 150)),
-            );
-        }
-
-        if !self.startup_warnings.is_empty() {
-            ui.add_space(4.0);
-            let mut dismiss = false;
-            egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(56, 42, 22))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(185, 130, 45)))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            for warning in &self.startup_warnings {
-                                ui.label(
-                                    RichText::new(format!("⚠ {warning}"))
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(245, 210, 120)),
-                                );
-                            }
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Dismiss").clicked() {
-                                dismiss = true;
-                            }
-                        });
-                    });
-                });
-            if dismiss {
-                self.startup_warnings.clear();
-            }
-        }
-    }
-
-    fn render_tuner_panel(&mut self, ui: &mut egui::Ui) {
-        if !self.show_tuner {
-            return;
-        }
-
-        ui.add_space(6.0);
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(22, 26, 34))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("CHROMATIC TUNER (A4 = 440 Hz)").strong().size(13.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("E2 · A2 · D3 · G3 · B3 · E4")
-                                .size(11.0)
-                                .color(Color32::from_gray(140))
-                                .monospace(),
-                        );
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                let (note_str, hz_str, cents_val, in_tune) = match self.tuner_reading {
-                    Some(r) => (
-                        format!("{}{}", r.note_name, r.octave),
-                        format!("{:.1} Hz", r.frequency_hz),
-                        Some(r.cents),
-                        r.cents.abs() <= 3.5,
-                    ),
-                    None => ("--".to_string(), "Play a single string...".to_string(), None, false),
-                };
-
-                ui.horizontal(|ui| {
-                    let note_color = if in_tune {
-                        Color32::from_rgb(80, 230, 125)
-                    } else if cents_val.is_some() {
-                        Color32::from_rgb(245, 205, 95)
-                    } else {
-                        Color32::from_gray(110)
-                    };
-
-                    ui.add_sized(
-                        [76.0, 40.0],
-                        egui::Label::new(RichText::new(note_str).strong().size(30.0).color(note_color)),
-                    );
-
-                    ui.vertical(|ui| {
-                        // Visual cents bar (-50 .. 0 .. +50)
-                        let bar_w = (ui.available_width() - 95.0).max(140.0);
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(bar_w, 22.0), Sense::hover());
-                        let p = ui.painter();
-                        p.rect_filled(rect, 4.0, Color32::from_rgb(14, 16, 20));
-                        p.rect_stroke(
-                            rect,
-                            4.0,
-                            Stroke::new(1.0_f32, Color32::from_rgb(52, 58, 70)),
-                            egui::StrokeKind::Inside,
-                        );
-
-                        let center_x = rect.center().x;
-                        // Green center in-tune target band (±3.5 cents)
-                        let band_half = (3.5 / 50.0) * (rect.width() * 0.5);
-                        let target_rect = egui::Rect::from_min_max(
-                            egui::pos2(center_x - band_half, rect.min.y + 2.0),
-                            egui::pos2(center_x + band_half, rect.max.y - 2.0),
-                        );
-                        p.rect_filled(target_rect, 1.0, Color32::from_rgba_unmultiplied(50, 170, 90, 55));
-
-                        // Center tick
-                        p.line_segment(
-                            [
-                                egui::pos2(center_x, rect.min.y + 2.0),
-                                egui::pos2(center_x, rect.max.y - 2.0),
-                            ],
-                            Stroke::new(1.5_f32, Color32::from_gray(130)),
-                        );
-
-                        // Moving needle
-                        if let Some(cents) = cents_val {
-                            let norm = (cents / 50.0).clamp(-1.0, 1.0);
-                            let needle_x = center_x + norm * (rect.width() * 0.5 - 4.0);
-                            let needle_color = if in_tune {
-                                Color32::from_rgb(80, 235, 130)
-                            } else if cents.abs() <= 15.0 {
-                                Color32::from_rgb(245, 200, 75)
-                            } else {
-                                Color32::from_rgb(240, 85, 85)
-                            };
-                            p.line_segment(
-                                [
-                                    egui::pos2(needle_x, rect.min.y + 2.0),
-                                    egui::pos2(needle_x, rect.max.y - 2.0),
-                                ],
-                                Stroke::new(3.5_f32, needle_color),
-                            );
-                        }
-
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(hz_str).monospace().size(11.5).color(Color32::from_gray(175)));
-                            if let Some(cents) = cents_val {
-                                let cent_text = if in_tune {
-                                    format!("IN TUNE ({cents:+.1} c)")
-                                } else if cents < 0.0 {
-                                    format!("FLAT ({cents:+.1} c)")
-                                } else {
-                                    format!("SHARP ({cents:+.1} c)")
-                                };
-                                ui.label(
-                                    RichText::new(cent_text)
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(note_color),
-                                );
-                            }
-                        });
-                    });
-                });
-            });
-    }
-
-    fn render_asio_status_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(24, 27, 33))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                if let Some(ref host) = self.host {
-                    let info = &host.info;
-                    let buffer_str = if let Some(frames) = info.actual_buffer_frames {
-                        let ms = (frames as f64 / info.output_sample_rate as f64) * 1000.0;
-                        format!("{frames} samples ({ms:.2} ms)")
-                    } else if self.telemetry.block_frames > 0 {
-                        let frames = self.telemetry.block_frames;
-                        let ms = (frames as f64 / info.output_sample_rate as f64) * 1000.0;
-                        format!("{frames} samples ({ms:.2} ms)")
-                    } else {
-                        format!("{:?}", info.buffer_size)
-                    };
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("In:").strong().color(Color32::from_gray(170)));
-                        ui.label(format!(
-                            "{} (Ch{})",
-                            info.input_device_name,
-                            info.selected_input_channel + 1
-                        ));
-                        ui.separator();
-                        ui.label(RichText::new("Out:").strong().color(Color32::from_gray(170)));
-                        ui.label(format!(
-                            "{:?} · {}",
-                            info.output_mode, info.output_device_name
-                        ));
-                    });
-
-                    ui.add_space(4.0);
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Sample Rate:").color(Color32::from_gray(160)));
-                        ui.label(
-                            RichText::new(format!("{} Hz", info.output_sample_rate)).strong(),
-                        );
-                        ui.separator();
-                        ui.label(RichText::new("Buffer:").color(Color32::from_gray(160)));
-                        ui.label(RichText::new(buffer_str).strong());
-                        ui.separator();
-
-                        let cpu_color = if self.telemetry.cpu_pct >= 75.0 {
-                            Color32::from_rgb(235, 87, 87)
-                        } else if self.telemetry.cpu_pct >= 50.0 {
-                            Color32::from_rgb(235, 185, 70)
-                        } else {
-                            Color32::from_rgb(100, 210, 140)
-                        };
-                        ui.label(RichText::new("DSP:").color(Color32::from_gray(160)));
-                        ui.label(
-                            RichText::new(format!(
-                                "{:.0} µs avg / {} µs max ({:.1}%)",
-                                self.telemetry.dsp_avg_us,
-                                self.telemetry.dsp_max_us,
-                                self.telemetry.cpu_pct
-                            ))
-                            .color(cpu_color)
-                            .monospace(),
-                        );
-
-                        ui.separator();
-                        let xruns = self.telemetry.overruns + self.telemetry.underruns;
-                        let xrun_color = if xruns > 0 {
-                            Color32::from_rgb(235, 185, 70)
-                        } else {
-                            Color32::from_gray(160)
-                        };
-                        let xrun_text = format!(
-                            "Xruns: {}/{}",
-                            self.telemetry.overruns, self.telemetry.underruns
-                        );
-                        if ui
-                            .add(
-                                egui::Label::new(RichText::new(xrun_text).color(xrun_color).monospace())
-                                    .sense(Sense::click()),
-                            )
-                            .on_hover_text("Overruns / Underruns (click to reset)")
-                            .clicked()
-                        {
-                            self.state.reset_counters();
-                        }
-                    });
-                } else {
-                    ui.label(
-                        RichText::new("Audio engine is stopped. Click 'Start Audio' or open 'Audio I/O' to select devices.")
-                            .color(Color32::from_gray(180)),
-                    );
-                }
-
-                if let Some(ref err) = self.audio_error {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("Audio Error: {err}"))
-                            .color(Color32::from_rgb(240, 100, 100)),
-                    );
-                }
-            });
-    }
-
-    fn render_io_settings(&mut self, ui: &mut egui::Ui) {
-        if !self.show_io_settings {
-            return;
-        }
-
-        ui.add_space(6.0);
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(28, 31, 38))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Audio I/O Settings").strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Apply & Reconnect").clicked() {
-                            self.start_audio_engine();
-                        }
-                        if ui.button("Refresh Devices").clicked() {
-                            self.refresh_device_lists();
-                        }
-                        if ui
-                            .button("Reset Defaults")
-                            .on_hover_text(
-                                "Reset audio I/O, tone, and effect settings to factory defaults",
-                            )
-                            .clicked()
-                        {
-                            self.reset_to_defaults();
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                egui::Grid::new("audio_io_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("ASIO Input Device:");
-                        let current_asio = self
-                            .asio_config
-                            .device_hint
-                            .clone()
-                            .unwrap_or_else(|| "(Default ASIO)".to_string());
-                        egui::ComboBox::from_id_salt("asio_device_combo")
-                            .selected_text(&current_asio)
-                            .width(340.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(self.asio_config.device_hint.is_none(), "(Default ASIO)")
-                                    .clicked()
-                                {
-                                    self.asio_config.device_hint = None;
-                                }
-                                for name in &self.asio_devices {
-                                    let selected = self
-                                        .asio_config
-                                        .device_hint
-                                        .as_deref()
-                                        .is_some_and(|h| h.eq_ignore_ascii_case(name));
-                                    if ui.selectable_label(selected, name).clicked() {
-                                        self.asio_config.device_hint = Some(name.clone());
-                                    }
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Input Channel:");
-                        let available_channels = self
-                            .host
-                            .as_ref()
-                            .map(|h| (h.info.input_channels as usize).max(2))
-                            .unwrap_or(2);
-                        let channel_label = |idx: usize| -> String {
-                            match idx {
-                                0 => "Ch 1 (Mic / Line)".to_string(),
-                                1 => "Ch 2 (Guitar Hi-Z · AG03/AG06)".to_string(),
-                                n => format!("Ch {}", n + 1),
-                            }
-                        };
-                        if available_channels <= 2 {
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(
-                                    &mut self.asio_config.input_channel,
-                                    0,
-                                    channel_label(0),
-                                );
-                                ui.selectable_value(
-                                    &mut self.asio_config.input_channel,
-                                    1,
-                                    channel_label(1),
-                                );
-                            });
-                        } else {
-                            let selected_text = channel_label(self.asio_config.input_channel);
-                            egui::ComboBox::from_id_salt("input_channel_combo")
-                                .selected_text(selected_text)
-                                .width(260.0)
-                                .show_ui(ui, |ui| {
-                                    for idx in 0..available_channels {
-                                        ui.selectable_value(
-                                            &mut self.asio_config.input_channel,
-                                            idx,
-                                            channel_label(idx),
-                                        );
-                                    }
-                                });
-                        }
-                        ui.end_row();
-
-                        ui.label("Output Mode:");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(
-                                &mut self.asio_config.output_mode,
-                                OutputMode::Asio,
-                                "ASIO (AG03 / AG06 - Lowest Latency)",
-                            );
-                            ui.selectable_value(
-                                &mut self.asio_config.output_mode,
-                                OutputMode::Wasapi,
-                                "WASAPI (Wireless / Windows Out)",
-                            );
-                        });
-                        ui.end_row();
-
-                        if self.asio_config.output_mode == OutputMode::Wasapi {
-                            ui.label("WASAPI Output Device:");
-                            let current_wasapi = self
-                                .asio_config
-                                .output_device_hint
-                                .clone()
-                                .unwrap_or_else(|| "(Windows Default)".to_string());
-                            egui::ComboBox::from_id_salt("wasapi_device_combo")
-                                .selected_text(&current_wasapi)
-                                .width(340.0)
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_label(
-                                            self.asio_config.output_device_hint.is_none(),
-                                            "(Windows Default)",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.asio_config.output_device_hint = None;
-                                    }
-                                    for name in &self.wasapi_devices {
-                                        let selected = self
-                                            .asio_config
-                                            .output_device_hint
-                                            .as_deref()
-                                            .is_some_and(|h| h.eq_ignore_ascii_case(name));
-                                        if ui.selectable_label(selected, name).clicked() {
-                                            self.asio_config.output_device_hint = Some(name.clone());
-                                        }
-                                    }
-                                });
-                            ui.end_row();
-                        }
-                    });
-            });
-    }
-
-    fn render_pedalboard_card(&mut self, ui: &mut egui::Ui) {
-        let active_count = (0..MAX_PEDAL_SLOTS)
-            .filter(|&i| self.pedal_summaries[i].is_some() && self.pedals[i].enabled)
-            .count();
-
-        let mut action_load_dialog: Option<usize> = None;
-        let mut action_clear: Option<usize> = None;
-        let mut action_swap: Option<(usize, usize)> = None;
-        let mut action_quick_load: Option<(usize, PathBuf)> = None;
-
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(28, 31, 38))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("PRE-AMP PEDALS / EFFECTORS (.nam / .namb)")
-                            .strong()
-                            .size(14.0),
-                    );
-                    if active_count > 0 {
-                        status_pill(
-                            ui,
-                            &format!("{active_count} ACTIVE"),
-                            Color32::from_rgb(38, 145, 80),
-                        );
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let lib_label = if self.show_pedal_library {
-                            "Library ▲"
-                        } else {
-                            "Library ▼"
-                        };
-                        if ui.button(lib_label).clicked() {
-                            self.show_pedal_library = !self.show_pedal_library;
-                        }
-                        if self.pedal_folder.is_some() && ui.button("Rescan").clicked() {
-                            self.rescan_pedal_folder();
-                        }
-                        if ui.button("Folder...").clicked() {
-                            self.pick_pedal_folder();
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                for slot in 0..MAX_PEDAL_SLOTS {
-                    let is_selected = self.selected_pedal_slot == slot;
-                    let is_loaded = self.pedal_summaries[slot].is_some();
-                    let is_loading = self.loading_pedals[slot];
-                    let enabled = self.pedals[slot].enabled;
-
-                    let border_color = if is_selected {
-                        Color32::from_rgb(90, 155, 230)
-                    } else {
-                        Color32::from_rgb(48, 52, 62)
-                    };
-
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(22, 25, 31))
-                        .stroke(Stroke::new(if is_selected { 1.5_f32 } else { 1.0_f32 }, border_color))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let slot_label = format!("Slot {}", slot + 1);
-                                if ui
-                                    .selectable_label(
-                                        is_selected,
-                                        RichText::new(slot_label).strong().size(12.5),
-                                    )
-                                    .on_hover_text("Select target slot for quick-select library")
-                                    .clicked()
-                                {
-                                    self.selected_pedal_slot = slot;
-                                }
-
-                                if is_loading {
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new("Loading pedal...")
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(120, 190, 255)),
-                                    );
-                                } else if let Some(ref summary) = self.pedal_summaries[slot] {
-                                    let name_color = if enabled {
-                                        Color32::from_rgb(245, 195, 110)
-                                    } else {
-                                        Color32::from_gray(130)
-                                    };
-                                    ui.label(
-                                        RichText::new(&summary.file_name)
-                                            .strong()
-                                            .size(13.0)
-                                            .color(name_color),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new("Empty")
-                                            .italics()
-                                            .size(12.0)
-                                            .color(Color32::from_gray(120)),
-                                    );
-                                }
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let (toggle_text, toggle_bg, toggle_fg) =
-                                            if enabled && is_loaded {
-                                                (
-                                                    "ON",
-                                                    Color32::from_rgb(38, 145, 80),
-                                                    Color32::WHITE,
-                                                )
-                                            } else if enabled {
-                                                (
-                                                    "ON",
-                                                    Color32::from_rgb(55, 72, 62),
-                                                    Color32::from_gray(190),
-                                                )
-                                            } else {
-                                                (
-                                                    "BYPASS",
-                                                    Color32::from_rgb(52, 56, 66),
-                                                    Color32::from_gray(160),
-                                                )
-                                            };
-                                        let toggle_btn = egui::Button::new(
-                                            RichText::new(toggle_text)
-                                                .strong()
-                                                .size(11.0)
-                                                .color(toggle_fg),
-                                        )
-                                        .fill(toggle_bg)
-                                        .min_size(Vec2::new(56.0, 20.0));
-                                        if ui.add(toggle_btn).clicked() {
-                                            self.pedals[slot].enabled = !self.pedals[slot].enabled;
-                                            self.state
-                                                .set_pedal_enabled(slot, self.pedals[slot].enabled);
-                                        }
-
-                                        if ui
-                                            .add_enabled(
-                                                is_loaded && !is_loading,
-                                                egui::Button::new("Clear").small(),
-                                            )
-                                            .clicked()
-                                        {
-                                            action_clear = Some(slot);
-                                        }
-
-                                        if ui
-                                            .add_enabled(
-                                                !is_loading,
-                                                egui::Button::new("Load...").small(),
-                                            )
-                                            .clicked()
-                                        {
-                                            action_load_dialog = Some(slot);
-                                        }
-
-                                        if slot + 1 < MAX_PEDAL_SLOTS
-                                            && ui
-                                                .add_enabled(
-                                                    !is_loading && !self.loading_pedals[slot + 1],
-                                                    egui::Button::new("↓").small(),
-                                                )
-                                                .on_hover_text("Move pedal down in chain")
-                                                .clicked()
-                                        {
-                                            action_swap = Some((slot, slot + 1));
-                                        }
-
-                                        if slot > 0
-                                            && ui
-                                                .add_enabled(
-                                                    !is_loading && !self.loading_pedals[slot - 1],
-                                                    egui::Button::new("↑").small(),
-                                                )
-                                                .on_hover_text("Move pedal up in chain")
-                                                .clicked()
-                                        {
-                                            action_swap = Some((slot - 1, slot));
-                                        }
-                                    },
-                                );
-                            });
-
-                            if let Some(ref summary) = self.pedal_summaries[slot] {
-                                ui.add_space(4.0);
-                                let resample_text = if summary.resampled {
-                                    format!(
-                                        " · Resampled -> {} Hz (+{} smp)",
-                                        self.active_sample_rate(),
-                                        summary.resampler_latency_samples
-                                    )
-                                } else {
-                                    String::new()
-                                };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} ({}) · {} Hz{resample_text}",
-                                        summary.architecture,
-                                        summary.topology,
-                                        summary.model_sample_rate
-                                    ))
-                                    .size(11.0)
-                                    .color(Color32::from_gray(145)),
-                                );
-
-                                ui.add_space(4.0);
-                                ui.add_enabled_ui(enabled, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.add_sized([46.0, 18.0], egui::Label::new("Level"));
-                                        let lvl_slider = egui::Slider::new(
-                                            &mut self.pedals[slot].level_db,
-                                            -24.0..=24.0,
-                                        )
-                                        .suffix(" dB")
-                                        .fixed_decimals(1);
-                                        if ui.add_sized([155.0, 18.0], lvl_slider).changed() {
-                                            self.state.set_pedal_level_db(
-                                                slot,
-                                                self.pedals[slot].level_db,
-                                            );
-                                        }
-                                        if ui.small_button("0 dB").clicked() {
-                                            self.pedals[slot].level_db = 0.0;
-                                            self.state.set_pedal_level_db(slot, 0.0);
-                                        }
-
-                                        ui.add_space(10.0);
-                                        ui.add_sized([34.0, 18.0], egui::Label::new("Mix"));
-                                        let mut mix_pct = self.pedals[slot].mix * 100.0;
-                                        let mix_slider =
-                                            egui::Slider::new(&mut mix_pct, 0.0..=100.0)
-                                                .suffix(" %")
-                                                .fixed_decimals(0);
-                                        if ui
-                                            .add_sized(
-                                                [(ui.available_width() - 8.0).max(90.0), 18.0],
-                                                mix_slider,
-                                            )
-                                            .changed()
-                                        {
-                                            self.pedals[slot].mix = mix_pct / 100.0;
-                                            self.state
-                                                .set_pedal_mix(slot, self.pedals[slot].mix);
-                                        }
-                                    });
-                                });
-                            }
-                        });
-
-                    if slot + 1 < MAX_PEDAL_SLOTS {
-                        ui.add_space(5.0);
-                    }
-                }
-
-                // Quick-Select Pedal Folder Browser
-                if self.show_pedal_library {
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    if let Some(ref folder) = self.pedal_folder {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Library -> Slot {} ({} files)",
-                                    self.selected_pedal_slot + 1,
-                                    self.pedal_library.len()
-                                ))
-                                .strong()
-                                .size(12.0),
-                            );
-                            ui.label(
-                                RichText::new(folder.display().to_string())
-                                    .size(11.0)
-                                    .color(Color32::from_gray(135)),
-                            );
-                        });
-
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Filter:");
-                            ui.add_sized(
-                                [(ui.available_width() - 56.0).max(120.0), 20.0],
-                                egui::TextEdit::singleline(&mut self.pedal_filter)
-                                    .hint_text("Filter pedal models by filename..."),
-                            );
-                            if !self.pedal_filter.is_empty() && ui.small_button("×").clicked() {
-                                self.pedal_filter.clear();
-                            }
-                        });
-
-                        ui.add_space(4.0);
-
-                        let filter_lower = self.pedal_filter.to_ascii_lowercase();
-                        let active_slot_path =
-                            self.dsp_config.pedal_paths[self.selected_pedal_slot].as_ref();
-
-                        if self.pedal_library.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "No .nam / .namb files found in the selected folder.",
-                                )
-                                .italics()
-                                .size(12.0)
-                                .color(Color32::from_gray(140)),
-                            );
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .id_salt("pedal_library_scroll")
-                                .max_height(165.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    let mut shown = 0usize;
-                                    for entry in &self.pedal_library {
-                                        if !filter_lower.is_empty()
-                                            && !entry
-                                                .display_name
-                                                .to_ascii_lowercase()
-                                                .contains(&filter_lower)
-                                        {
-                                            continue;
-                                        }
-                                        shown += 1;
-                                        let is_current = active_slot_path
-                                            .is_some_and(|p| p == &entry.path);
-                                        if ui
-                                            .selectable_label(is_current, &entry.display_name)
-                                            .clicked()
-                                        {
-                                            action_quick_load =
-                                                Some((self.selected_pedal_slot, entry.path.clone()));
-                                        }
-                                    }
-                                    if shown == 0 {
-                                        ui.label(
-                                            RichText::new("No matching pedal files.")
-                                                .italics()
-                                                .size(12.0)
-                                                .color(Color32::from_gray(140)),
-                                        );
-                                    }
-                                });
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new(
-                                "Select a folder containing your .nam / .namb pedal files for 1-click loading, or use Load... on any slot.",
-                            )
-                            .italics()
-                            .size(12.0)
-                            .color(Color32::from_gray(145)),
-                        );
-                    }
-                }
-            });
-
-        if let Some(slot) = action_load_dialog {
-            self.selected_pedal_slot = slot;
-            self.pick_and_load_pedal(slot);
-        }
-        if let Some(slot) = action_clear {
-            self.clear_pedal(slot);
-        }
-        if let Some((a, b)) = action_swap {
-            self.swap_pedal_slots(a, b);
-        }
-        if let Some((slot, path)) = action_quick_load {
-            if !self.pedals[slot].enabled {
-                self.pedals[slot].enabled = true;
-                self.state.set_pedal_enabled(slot, true);
-            }
-            self.spawn_load_pedal(slot, path);
-        }
-    }
-
-    fn render_model_cards(&mut self, ui: &mut egui::Ui) {
-        if let Some(ref err) = self.load_error {
-            let mut dismiss = false;
-            egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(60, 26, 26))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(err).color(Color32::from_rgb(255, 160, 160)));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Dismiss").clicked() {
-                                dismiss = true;
-                            }
-                        });
-                    });
-                });
-            if dismiss {
-                self.load_error = None;
-            }
-            ui.add_space(6.0);
-        }
-
-        // --- NAM Amp Card ---
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(28, 31, 38))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("NAM AMP MODEL").strong().size(14.0));
-                    if self.loading_nam {
-                        ui.spinner();
-                        ui.label(RichText::new("Loading & prewarming...").color(Color32::from_rgb(120, 190, 255)));
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.checkbox(&mut self.amp_bypass, "Bypass Amp").changed() {
-                            self.state.set_amp_bypass(self.amp_bypass);
-                        }
-                        if ui
-                            .add_enabled(
-                                self.nam_summary.is_some() && !self.loading_nam,
-                                egui::Button::new("Clear"),
-                            )
-                            .clicked()
-                        {
-                            self.clear_nam();
-                        }
-                        if ui
-                            .add_enabled(!self.loading_nam, egui::Button::new("Load .nam..."))
-                            .clicked()
-                        {
-                            self.pick_and_load_nam();
-                        }
-                    });
-                });
-
-                ui.add_space(4.0);
-
-                if let Some(ref nam) = self.nam_summary {
-                    let name_color = if self.amp_bypass {
-                        Color32::from_gray(130)
-                    } else {
-                        Color32::from_rgb(240, 210, 130)
-                    };
-                    ui.label(RichText::new(&nam.file_name).strong().size(15.0).color(name_color));
-                    let resample_text = if nam.resampled {
-                        format!(
-                            " · Resampled -> {} Hz (+{} smp)",
-                            self.active_sample_rate(),
-                            nam.resampler_latency_samples
-                        )
-                    } else {
-                        String::new()
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "{} ({}) · {} Hz{resample_text}",
-                            nam.architecture, nam.topology, nam.model_sample_rate
-                        ))
-                        .size(12.0)
-                        .color(Color32::from_gray(160)),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("No NAM model loaded (Clean Passthrough)")
-                            .italics()
-                            .color(Color32::from_gray(140)),
-                    );
-                }
-            });
-
-        ui.add_space(8.0);
-
-        // --- Cabinet IR Card ---
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(28, 31, 38))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("CABINET IR").strong().size(14.0));
-                    if self.loading_cab {
-                        ui.spinner();
-                        ui.label(RichText::new("Loading IR...").color(Color32::from_rgb(120, 190, 255)));
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.checkbox(&mut self.ir_bypass, "Bypass IR").changed() {
-                            self.state.set_ir_bypass(self.ir_bypass);
-                        }
-                        if ui
-                            .add_enabled(
-                                self.cab_summary.is_some() && !self.loading_cab,
-                                egui::Button::new("Clear"),
-                            )
-                            .clicked()
-                        {
-                            self.clear_cab();
-                        }
-                        if ui
-                            .add_enabled(!self.loading_cab, egui::Button::new("Load IR (.wav)..."))
-                            .clicked()
-                        {
-                            self.pick_and_load_cab();
-                        }
-                    });
-                });
-
-                ui.add_space(4.0);
-
-                if let Some(ref ir) = self.cab_summary {
-                    let name_color = if self.ir_bypass {
-                        Color32::from_gray(130)
-                    } else {
-                        Color32::from_rgb(130, 215, 240)
-                    };
-                    ui.label(RichText::new(&ir.file_name).strong().size(15.0).color(name_color));
-                    let lat_ms = (ir.latency_samples as f64 / ir.sample_rate.max(1) as f64) * 1000.0;
-                    ui.label(
-                        RichText::new(format!(
-                            "{} samples @ {} Hz · Partition {} ({:.2} ms latency)",
-                            ir.ir_samples, ir.sample_rate, ir.partition_size, lat_ms
-                        ))
-                        .size(12.0)
-                        .color(Color32::from_gray(160)),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("No Cabinet IR loaded")
-                            .italics()
-                            .color(Color32::from_gray(140)),
-                    );
-                }
-            });
-    }
-
-    fn render_gain_and_meters(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(28, 31, 38))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.label(RichText::new("GAIN STAGING & LEVEL METERS").strong().size(14.0));
-                ui.add_space(8.0);
-
-                // Input Gain Slider
-                ui.horizontal(|ui| {
-                    ui.add_sized([105.0, 20.0], egui::Label::new("Input Gain"));
-                    let slider = egui::Slider::new(&mut self.input_gain_db, -24.0..=36.0)
-                        .suffix(" dB")
-                        .fixed_decimals(1);
-                    if ui.add_sized([ui.available_width() - 62.0, 20.0], slider).changed() {
-                        self.state.set_input_gain_db(self.input_gain_db);
-                    }
-                    if ui.small_button("0 dB").clicked() {
-                        self.input_gain_db = 0.0;
-                        self.state.set_input_gain_db(0.0);
-                    }
-                });
-
-                ui.add_space(4.0);
-
-                // Output Volume Slider
-                ui.horizontal(|ui| {
-                    ui.add_sized([105.0, 20.0], egui::Label::new("Output Volume"));
-                    let slider = egui::Slider::new(&mut self.output_volume_db, -48.0..=18.0)
-                        .suffix(" dB")
-                        .fixed_decimals(1);
-                    if ui.add_sized([ui.available_width() - 62.0, 20.0], slider).changed() {
-                        self.state.set_output_volume_db(self.output_volume_db);
-                    }
-                    if ui.small_button("0 dB").clicked() {
-                        self.output_volume_db = 0.0;
-                        self.state.set_output_volume_db(0.0);
-                    }
-                });
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                // Input Level Meter
-                let in_label = format!("Input (Ch{})", self.asio_config.input_channel + 1);
-                draw_level_meter(ui, &in_label, &mut self.input_meter, "CLIP");
-
-                ui.add_space(6.0);
-
-                // Output Level Meter
-                draw_level_meter(ui, "Output (Post)", &mut self.output_meter, "LIMIT");
-            });
-    }
-
-    fn render_gate_and_eq_card(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(28, 31, 38))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                // --- Pre-Amp Noise Gate ---
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("NOISE GATE (PRE-AMP)").strong().size(13.5));
-                    if self.gate.enabled {
-                        let open = self.state.gate_gain() > 0.5;
-                        let (label, color) = if open {
-                            ("OPEN", Color32::from_rgb(38, 145, 80))
-                        } else {
-                            ("GATED", Color32::from_rgb(175, 115, 35))
-                        };
-                        status_pill(ui, label, color);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.checkbox(&mut self.gate.enabled, "Enable Gate").changed() {
-                            self.state.set_gate_enabled(self.gate.enabled);
-                        }
-                    });
-                });
-
-                ui.add_space(4.0);
-                ui.add_enabled_ui(self.gate.enabled, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([105.0, 20.0], egui::Label::new("Threshold"));
-                        let slider = egui::Slider::new(&mut self.gate.threshold_db, -80.0..=-10.0)
-                            .suffix(" dB")
-                            .fixed_decimals(1);
-                        if ui.add_sized([ui.available_width() - 62.0, 20.0], slider).changed() {
-                            self.state.set_gate_threshold_db(self.gate.threshold_db);
-                        }
-                        if ui.small_button("-50 dB").clicked() {
-                            self.gate.threshold_db = -50.0;
-                            self.state.set_gate_threshold_db(-50.0);
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // --- 3-Band Tone Stack EQ ---
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("3-BAND TONE STACK EQ").strong().size(13.5));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.checkbox(&mut self.eq.enabled, "Enable EQ").changed() {
-                            self.state.set_eq_enabled(self.eq.enabled);
-                        }
-                        if ui.small_button("Flat (0 dB)").clicked() {
-                            self.eq.bass_db = 0.0;
-                            self.eq.mid_db = 0.0;
-                            self.eq.treble_db = 0.0;
-                            self.state.set_eq_bass_db(0.0);
-                            self.state.set_eq_mid_db(0.0);
-                            self.state.set_eq_treble_db(0.0);
-                        }
-                    });
-                });
-
-                ui.add_space(4.0);
-                ui.add_enabled_ui(self.eq.enabled, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([105.0, 20.0], egui::Label::new("Bass (120 Hz)"));
-                        let slider = egui::Slider::new(&mut self.eq.bass_db, -12.0..=12.0)
-                            .suffix(" dB")
-                            .fixed_decimals(1);
-                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
-                            self.state.set_eq_bass_db(self.eq.bass_db);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_sized([105.0, 20.0], egui::Label::new("Mid (800 Hz)"));
-                        let slider = egui::Slider::new(&mut self.eq.mid_db, -12.0..=12.0)
-                            .suffix(" dB")
-                            .fixed_decimals(1);
-                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
-                            self.state.set_eq_mid_db(self.eq.mid_db);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_sized([105.0, 20.0], egui::Label::new("Treble (3.2 kHz)"));
-                        let slider = egui::Slider::new(&mut self.eq.treble_db, -12.0..=12.0)
-                            .suffix(" dB")
-                            .fixed_decimals(1);
-                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
-                            self.state.set_eq_treble_db(self.eq.treble_db);
-                        }
-                    });
-                });
-            });
-    }
-
-    fn render_spatial_effects_card(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(28, 31, 38))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                // --- Delay ---
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("DELAY (POST-CAB)").strong().size(13.5));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.checkbox(&mut self.delay.enabled, "Enable Delay").changed() {
-                            self.state.set_delay_enabled(self.delay.enabled);
-                        }
-                    });
-                });
-
-                ui.add_space(4.0);
-                ui.add_enabled_ui(self.delay.enabled, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([105.0, 20.0], egui::Label::new("Time"));
-                        let slider = egui::Slider::new(&mut self.delay.time_ms, 20.0..=1000.0)
-                            .suffix(" ms")
-                            .fixed_decimals(0);
-                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
-                            self.state.set_delay_time_ms(self.delay.time_ms);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_sized([105.0, 20.0], egui::Label::new("Feedback"));
-                        let mut fb_pct = self.delay.feedback * 100.0;
-                        let slider = egui::Slider::new(&mut fb_pct, 0.0..=85.0)
-                            .suffix(" %")
-                            .fixed_decimals(0);
-                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
-                            self.delay.feedback = fb_pct / 100.0;
-                            self.state.set_delay_feedback(self.delay.feedback);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_sized([105.0, 20.0], egui::Label::new("Mix"));
-                        let mut mix_pct = self.delay.mix * 100.0;
-                        let slider = egui::Slider::new(&mut mix_pct, 0.0..=100.0)
-                            .suffix(" %")
-                            .fixed_decimals(0);
-                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
-                            self.delay.mix = mix_pct / 100.0;
-                            self.state.set_delay_mix(self.delay.mix);
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // --- Reverb ---
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("REVERB (FREEVERB)").strong().size(13.5));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.checkbox(&mut self.reverb.enabled, "Enable Reverb").changed() {
-                            self.state.set_reverb_enabled(self.reverb.enabled);
-                        }
-                    });
-                });
-
-                ui.add_space(4.0);
-                ui.add_enabled_ui(self.reverb.enabled, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([105.0, 20.0], egui::Label::new("Room Size"));
-                        let mut size_pct = self.reverb.room_size * 100.0;
-                        let slider = egui::Slider::new(&mut size_pct, 0.0..=100.0)
-                            .suffix(" %")
-                            .fixed_decimals(0);
-                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
-                            self.reverb.room_size = size_pct / 100.0;
-                            self.state.set_reverb_room_size(self.reverb.room_size);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_sized([105.0, 20.0], egui::Label::new("Damping"));
-                        let mut damp_pct = self.reverb.damping * 100.0;
-                        let slider = egui::Slider::new(&mut damp_pct, 0.0..=100.0)
-                            .suffix(" %")
-                            .fixed_decimals(0);
-                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
-                            self.reverb.damping = damp_pct / 100.0;
-                            self.state.set_reverb_damping(self.reverb.damping);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_sized([105.0, 20.0], egui::Label::new("Mix"));
-                        let mut mix_pct = self.reverb.mix * 100.0;
-                        let slider = egui::Slider::new(&mut mix_pct, 0.0..=100.0)
-                            .suffix(" %")
-                            .fixed_decimals(0);
-                        if ui.add_sized([ui.available_width() - 8.0, 20.0], slider).changed() {
-                            self.reverb.mix = mix_pct / 100.0;
-                            self.state.set_reverb_mix(self.reverb.mix);
-                        }
-                    });
-                });
-            });
-    }
 }
 
 impl eframe::App for AmpApp {
@@ -2507,186 +1239,13 @@ impl eframe::App for AmpApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::central_panel(&ctx.style())
-                    .fill(Color32::from_rgb(18, 20, 25))
-                    .inner_margin(egui::Margin::same(14)),
-            )
-            .show(ctx, |ui| {
-                self.render_header(ui);
-                ui.add_space(8.0);
-                self.render_asio_status_bar(ui);
-                self.render_io_settings(ui);
-                self.render_tuner_panel(ui);
-                ui.add_space(8.0);
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.render_pedalboard_card(ui);
-                        ui.add_space(8.0);
-                        self.render_model_cards(ui);
-                        ui.add_space(8.0);
-                        self.render_gate_and_eq_card(ui);
-                        ui.add_space(8.0);
-                        self.render_spatial_effects_card(ui);
-                        ui.add_space(8.0);
-                        self.render_gain_and_meters(ui);
-                    });
-            });
+        self.render_ui(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_app_config_now();
         self.state.running.store(false, Ordering::Relaxed);
         self.stop_audio_engine();
-    }
-}
-
-fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(color)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).strong().size(11.0).color(Color32::WHITE));
-        });
-}
-
-/// Converts a linear amplitude (`0.0..=1.0+`) into dBFS clamped at `-60.0 dB`.
-fn linear_to_dbfs(linear: f32) -> f32 {
-    if linear <= 1e-4 {
-        -60.0
-    } else {
-        (20.0 * linear.log10()).clamp(-60.0, 6.0)
-    }
-}
-
-/// Normalizes a dBFS value in `[-60.0, 0.0]` to `[0.0, 1.0]` for meter bar rendering.
-fn dbfs_to_norm(db: f32) -> f32 {
-    ((db + 60.0) / 60.0).clamp(0.0, 1.0)
-}
-
-fn draw_level_meter(ui: &mut egui::Ui, label: &str, meter: &mut MeterState, clip_badge: &str) {
-    let db = linear_to_dbfs(meter.display_linear);
-    let norm = dbfs_to_norm(db);
-    let hold_norm = dbfs_to_norm(linear_to_dbfs(meter.peak_hold_linear));
-
-    ui.horizontal(|ui| {
-        ui.add_sized([105.0, 18.0], egui::Label::new(label));
-
-        let bar_width = (ui.available_width() - 122.0).max(80.0);
-        let (rect, _response) =
-            ui.allocate_exact_size(Vec2::new(bar_width, 18.0), Sense::hover());
-
-        let painter = ui.painter();
-        painter.rect_filled(rect, 3.0, Color32::from_rgb(16, 18, 22));
-        painter.rect_stroke(
-            rect,
-            3.0,
-            Stroke::new(1.0_f32, Color32::from_rgb(52, 56, 66)),
-            egui::StrokeKind::Inside,
-        );
-
-        // Draw segmented green / yellow / red fill
-        if norm > 0.0 {
-            let inner = rect.shrink(2.0);
-            let fill_w = inner.width() * norm;
-
-            // Thresholds: -12 dB (0.80) yellow, -3 dB (0.95) red
-            let green_end = inner.width() * 0.80;
-            let yellow_end = inner.width() * 0.95;
-
-            let g_w = fill_w.min(green_end);
-            if g_w > 0.0 {
-                let r = egui::Rect::from_min_size(inner.min, Vec2::new(g_w, inner.height()));
-                painter.rect_filled(r, 1.5, Color32::from_rgb(65, 200, 110));
-            }
-            if fill_w > green_end {
-                let y_w = (fill_w - green_end).min(yellow_end - green_end);
-                let r = egui::Rect::from_min_size(
-                    egui::pos2(inner.min.x + green_end, inner.min.y),
-                    Vec2::new(y_w, inner.height()),
-                );
-                painter.rect_filled(r, 0.0, Color32::from_rgb(235, 195, 65));
-            }
-            if fill_w > yellow_end {
-                let r_w = fill_w - yellow_end;
-                let r = egui::Rect::from_min_size(
-                    egui::pos2(inner.min.x + yellow_end, inner.min.y),
-                    Vec2::new(r_w, inner.height()),
-                );
-                painter.rect_filled(r, 0.0, Color32::from_rgb(235, 75, 75));
-            }
-        }
-
-        // Peak-hold tick mark
-        if hold_norm > 0.01 {
-            let inner = rect.shrink(2.0);
-            let x = inner.min.x + inner.width() * hold_norm;
-            painter.line_segment(
-                [egui::pos2(x, inner.min.y), egui::pos2(x, inner.max.y)],
-                Stroke::new(2.0_f32, Color32::WHITE),
-            );
-        }
-
-        // Numeric dBFS readout
-        let db_text = if db <= -59.5 {
-            "-inf dB".to_string()
-        } else {
-            format!("{db:+5.1} dB")
-        };
-        ui.add_sized(
-            [60.0, 18.0],
-            egui::Label::new(RichText::new(db_text).monospace().size(11.5)),
-        );
-
-        // Clickable CLIP / LIMIT warning indicator
-        let (badge_bg, badge_fg) = if meter.clipped {
-            (Color32::from_rgb(220, 50, 50), Color32::WHITE)
-        } else {
-            (Color32::from_rgb(40, 44, 52), Color32::from_gray(110))
-        };
-        let btn = egui::Button::new(RichText::new(clip_badge).strong().size(10.5).color(badge_fg))
-            .fill(badge_bg)
-            .min_size(Vec2::new(48.0, 18.0));
-        if ui
-            .add(btn)
-            .on_hover_text("Click to clear clip indicator")
-            .clicked()
-        {
-            meter.clear_clip();
-        }
-    });
-}
-
-/// Applies dark studio visuals and registers a Japanese-capable Windows system font fallback
-/// so Japanese WASAPI device names (e.g. `スピーカー (INZONE H9...)`) and file paths render cleanly.
-fn configure_visuals_and_fonts(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::dark());
-
-    let mut fonts = FontDefinitions::default();
-    let candidate_paths = [
-        r"C:\Windows\Fonts\YuGothM.ttc",
-        r"C:\Windows\Fonts\meiryo.ttc",
-        r"C:\Windows\Fonts\msgothic.ttc",
-    ];
-
-    for path in candidate_paths {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("jp_fallback".to_owned(), Arc::new(FontData::from_owned(bytes)));
-            if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-                prop.push("jp_fallback".to_owned());
-            }
-            if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-                mono.push("jp_fallback".to_owned());
-            }
-            ctx.set_fonts(fonts);
-            break;
-        }
     }
 }
 
@@ -2722,7 +1281,9 @@ fn collect_pedal_files(
             let is_nam = path
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("nam") || ext.eq_ignore_ascii_case("namb"));
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("nam") || ext.eq_ignore_ascii_case("namb")
+                });
             if is_nam {
                 let display_name = path
                     .strip_prefix(root)

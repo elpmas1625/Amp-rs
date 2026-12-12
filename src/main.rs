@@ -584,7 +584,7 @@ fn run_gui_mode(cli: CliArgs) -> Result<()> {
         startup_warnings,
     );
 
-    let initial_size = launch.ui.sanitized_window_size().unwrap_or([740.0, 820.0]);
+    let initial_size = launch.ui.sanitized_window_size().unwrap_or([820.0, 660.0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Amp-rs — Guitar Amp Simulator")
