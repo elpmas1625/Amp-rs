@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod config;
 mod dsp;
 mod preset;
 mod state;
@@ -14,13 +15,14 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use eframe::egui;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::audio::asio_host::{
     AsioConfig, AsioHost, DEFAULT_ASIO_DEVICE_HINT, DEFAULT_INPUT_CHANNEL_INDEX, OutputMode,
     list_asio_devices, list_wasapi_output_devices,
 };
+use crate::config::AppConfig;
 use crate::dsp::processor::{DEFAULT_IR_PARTITION_SIZE, MAX_PEDAL_SLOTS, ProcessorConfig};
 use crate::preset::Preset;
 use crate::state::SharedState;
@@ -99,17 +101,17 @@ struct CliArgs {
     cli_mode: bool,
     list_devices: bool,
     device_hint: Option<String>,
-    input_channel: usize,
-    output_mode: OutputMode,
+    input_channel: Option<usize>,
+    output_mode: Option<OutputMode>,
     output_device_hint: Option<String>,
     nam_path: Option<PathBuf>,
     ir_path: Option<PathBuf>,
     pedal_paths: [Option<PathBuf>; MAX_PEDAL_SLOTS],
-    input_gain_db: f32,
-    output_volume_db: f32,
+    input_gain_db: Option<f32>,
+    output_volume_db: Option<f32>,
     bypass_amp: bool,
     bypass_ir: bool,
-    ir_partition_size: usize,
+    ir_partition_size: Option<usize>,
     ir_normalize: bool,
     preset_path: Option<PathBuf>,
 }
@@ -154,19 +156,19 @@ where
     let mut show_help = false;
     let mut cli_mode = false;
     let mut list_devices = false;
-    let mut device_hint = Some(DEFAULT_ASIO_DEVICE_HINT.to_string());
-    let mut input_channel = DEFAULT_INPUT_CHANNEL_INDEX;
-    let mut output_mode = OutputMode::Asio;
+    let mut device_hint = None;
+    let mut input_channel = None;
+    let mut output_mode = None;
     let mut output_device_hint = None;
     let mut nam_path = None;
     let mut ir_path = None;
     let mut pedal_paths: [Option<PathBuf>; MAX_PEDAL_SLOTS] = std::array::from_fn(|_| None);
     let mut next_pedal_slot = 0usize;
-    let mut input_gain_db: f32 = 0.0;
-    let mut output_volume_db: f32 = 0.0;
+    let mut input_gain_db: Option<f32> = None;
+    let mut output_volume_db: Option<f32> = None;
     let mut bypass_amp = false;
     let mut bypass_ir = false;
-    let mut ir_partition_size = DEFAULT_IR_PARTITION_SIZE;
+    let mut ir_partition_size: Option<usize> = None;
     let mut ir_normalize = false;
     let mut preset_path = None;
 
@@ -193,16 +195,16 @@ where
                 if ch_1based == 0 {
                     anyhow::bail!("Channel number is 1-based (use 1 for Ch1, 2 for Ch2)");
                 }
-                input_channel = ch_1based - 1;
+                input_channel = Some(ch_1based - 1);
             }
             "--wasapi-out" | "-w" => {
-                output_mode = OutputMode::Wasapi;
+                output_mode = Some(OutputMode::Wasapi);
             }
             "--output-device" | "-o" => {
                 let value = args.next().ok_or_else(|| {
                     anyhow!("--output-device requires a WASAPI output device name")
                 })?;
-                output_mode = OutputMode::Wasapi;
+                output_mode = Some(OutputMode::Wasapi);
                 output_device_hint = Some(value);
             }
             "--nam" | "-n" => {
@@ -233,17 +235,19 @@ where
                 let value = args
                     .next()
                     .ok_or_else(|| anyhow!("--input-gain requires a dB value (e.g. 6.0)"))?;
-                input_gain_db = value.parse().map_err(|_| {
+                let parsed: f32 = value.parse().map_err(|_| {
                     anyhow!("Invalid --input-gain value '{value}'; expected a number in dB")
                 })?;
+                input_gain_db = Some(parsed);
             }
             "--output-volume" | "-v" => {
                 let value = args.next().ok_or_else(|| {
                     anyhow!("--output-volume requires a dB value (e.g. -3.0)")
                 })?;
-                output_volume_db = value.parse().map_err(|_| {
+                let parsed: f32 = value.parse().map_err(|_| {
                     anyhow!("Invalid --output-volume value '{value}'; expected a number in dB")
                 })?;
+                output_volume_db = Some(parsed);
             }
             "--bypass-amp" => bypass_amp = true,
             "--bypass-ir" => bypass_ir = true,
@@ -251,12 +255,13 @@ where
                 let value = args.next().ok_or_else(|| {
                     anyhow!("--ir-partition requires a sample count (e.g. 64, 128, 256)")
                 })?;
-                ir_partition_size = value.parse().map_err(|_| {
+                let parsed: usize = value.parse().map_err(|_| {
                     anyhow!("Invalid --ir-partition value '{value}'; expected a positive integer")
                 })?;
-                if ir_partition_size < 16 {
+                if parsed < 16 {
                     anyhow::bail!("--ir-partition must be at least 16 samples");
                 }
+                ir_partition_size = Some(parsed);
             }
             "--ir-normalize" => ir_normalize = true,
             "--preset" | "-p" => {
@@ -298,15 +303,17 @@ where
 
 fn run_cli_mode(cli: CliArgs) -> Result<()> {
     let state = Arc::new(SharedState::new());
-    state.set_input_gain_db(cli.input_gain_db);
-    state.set_output_volume_db(cli.output_volume_db);
+    state.set_input_gain_db(cli.input_gain_db.unwrap_or(0.0));
+    state.set_output_volume_db(cli.output_volume_db.unwrap_or(0.0));
     state.set_amp_bypass(cli.bypass_amp);
     state.set_ir_bypass(cli.bypass_ir);
 
     let asio_config = AsioConfig {
-        device_hint: cli.device_hint,
-        input_channel: cli.input_channel,
-        output_mode: cli.output_mode,
+        device_hint: cli
+            .device_hint
+            .or_else(|| Some(DEFAULT_ASIO_DEVICE_HINT.to_string())),
+        input_channel: cli.input_channel.unwrap_or(DEFAULT_INPUT_CHANNEL_INDEX),
+        output_mode: cli.output_mode.unwrap_or(OutputMode::Asio),
         output_device_hint: cli.output_device_hint,
     };
 
@@ -314,7 +321,7 @@ fn run_cli_mode(cli: CliArgs) -> Result<()> {
         pedal_paths: cli.pedal_paths,
         nam_path: cli.nam_path,
         ir_path: cli.ir_path,
-        ir_partition_size: cli.ir_partition_size,
+        ir_partition_size: cli.ir_partition_size.unwrap_or(DEFAULT_IR_PARTITION_SIZE),
         ir_normalize: cli.ir_normalize,
     };
 
@@ -460,44 +467,128 @@ fn run_list_devices() -> Result<()> {
     Ok(())
 }
 
+/// Resolves GUI launch settings with priority:
+/// 1. Explicit CLI flags (`--device`, `--nam`, `--input-gain`, etc.)
+/// 2. Explicit `--preset <PATH>` file
+/// 3. Auto-saved `AppConfig` from previous session
+/// 4. Built-in application defaults
+fn resolve_gui_launch_config(
+    saved: Option<AppConfig>,
+    cli: &CliArgs,
+    cli_preset: Option<(Preset, String)>,
+    config_path: Option<PathBuf>,
+    startup_warnings: Vec<String>,
+) -> GuiLaunchConfig {
+    let base = saved.unwrap_or_default();
+
+    let asio = AsioConfig {
+        device_hint: cli.device_hint.clone().or(base.audio.device_hint),
+        input_channel: cli.input_channel.unwrap_or(base.audio.input_channel),
+        output_mode: cli.output_mode.unwrap_or(base.audio.output_mode),
+        output_device_hint: cli
+            .output_device_hint
+            .clone()
+            .or(base.audio.output_device_hint),
+    };
+
+    let (mut tone, initial_preset_name) = if let Some((preset, name)) = cli_preset {
+        (preset, Some(name))
+    } else {
+        (base.tone, base.active_preset_name)
+    };
+
+    if let Some(ref path) = cli.nam_path {
+        tone.nam_path = Some(path.clone());
+    }
+    if let Some(ref path) = cli.ir_path {
+        tone.ir_path = Some(path.clone());
+    }
+    for (idx, maybe_path) in cli.pedal_paths.iter().enumerate() {
+        if let Some(path) = maybe_path {
+            if idx >= tone.pedals.len() {
+                tone.pedals.resize_with(idx + 1, Default::default);
+            }
+            tone.pedals[idx].path = Some(path.clone());
+        }
+    }
+    if let Some(gain) = cli.input_gain_db {
+        tone.input_gain_db = gain;
+    }
+    if let Some(vol) = cli.output_volume_db {
+        tone.output_volume_db = vol;
+    }
+    if cli.bypass_amp {
+        tone.amp_bypass = true;
+    }
+    if cli.bypass_ir {
+        tone.ir_bypass = true;
+    }
+
+    let dsp = ProcessorConfig {
+        pedal_paths: std::array::from_fn(|i| tone.pedals.get(i).and_then(|s| s.path.clone())),
+        nam_path: tone.nam_path.clone(),
+        ir_path: tone.ir_path.clone(),
+        ir_partition_size: cli.ir_partition_size.unwrap_or(base.ir_partition_size),
+        ir_normalize: cli.ir_normalize || base.ir_normalize,
+    };
+
+    GuiLaunchConfig {
+        asio,
+        dsp,
+        initial_tone: tone,
+        initial_preset_name,
+        ui: base.ui,
+        config_path,
+        startup_warnings,
+    }
+}
+
 fn run_gui_mode(cli: CliArgs) -> Result<()> {
-    let (initial_preset, initial_preset_name) = if let Some(ref path) = cli.preset_path {
+    let config_path = AppConfig::default_config_path();
+    let mut startup_warnings = Vec::new();
+
+    let saved_config = match config_path.as_deref() {
+        Some(path) => match AppConfig::load_from_file(path) {
+            Ok(Some(cfg)) => {
+                info!(path = %path.display(), "Restored saved app config");
+                Some(cfg)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "Failed to load saved app config; using defaults");
+                startup_warnings.push(format!(
+                    "Saved config could not be loaded ({err}); fell back to defaults."
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+
+    let cli_preset = if let Some(ref path) = cli.preset_path {
         let preset = Preset::load_from_file(path)?;
         let name = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        (Some(preset), Some(name))
+        Some((preset, name))
     } else {
-        (None, None)
+        None
     };
 
-    let launch = GuiLaunchConfig {
-        asio: AsioConfig {
-            device_hint: cli.device_hint,
-            input_channel: cli.input_channel,
-            output_mode: cli.output_mode,
-            output_device_hint: cli.output_device_hint,
-        },
-        dsp: ProcessorConfig {
-            pedal_paths: cli.pedal_paths,
-            nam_path: cli.nam_path,
-            ir_path: cli.ir_path,
-            ir_partition_size: cli.ir_partition_size,
-            ir_normalize: cli.ir_normalize,
-        },
-        input_gain_db: cli.input_gain_db,
-        output_volume_db: cli.output_volume_db,
-        amp_bypass: cli.bypass_amp,
-        ir_bypass: cli.bypass_ir,
-        initial_preset,
-        initial_preset_name,
-    };
+    let launch = resolve_gui_launch_config(
+        saved_config,
+        &cli,
+        cli_preset,
+        config_path,
+        startup_warnings,
+    );
 
+    let initial_size = launch.ui.sanitized_window_size().unwrap_or([740.0, 820.0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Amp-rs — Guitar Amp Simulator")
-            .with_inner_size([740.0, 820.0])
+            .with_inner_size(initial_size)
             .with_min_inner_size([600.0, 520.0]),
         ..Default::default()
     };
@@ -595,5 +686,93 @@ mod tests {
     fn parse_unknown_argument_returns_error() {
         let err = parse_args_from(["--unknown-flag"]).err().unwrap();
         assert!(err.to_string().contains("Unknown argument"));
+    }
+
+    #[test]
+    fn saved_config_is_restored_when_no_cli_overrides() {
+        let mut saved = AppConfig::default();
+        saved.audio.device_hint = Some("Custom ASIO".to_string());
+        saved.audio.input_channel = 3;
+        saved.audio.output_mode = OutputMode::Wasapi;
+        saved.audio.output_device_hint = Some("INZONE H9".to_string());
+        saved.tone.nam_path = Some(PathBuf::from("saved/amp.nam"));
+        saved.tone.ir_path = Some(PathBuf::from("saved/cab.wav"));
+        saved.tone.input_gain_db = 5.0;
+        saved.tone.output_volume_db = -3.5;
+        saved.tone.gate_enabled = true;
+        saved.active_preset_name = Some("SavedTone".to_string());
+        saved.ir_partition_size = 256;
+        saved.ir_normalize = true;
+        saved.ui.show_tuner = true;
+
+        let cli = parse_args_from(Vec::<String>::new()).unwrap();
+        let launch = resolve_gui_launch_config(Some(saved), &cli, None, None, Vec::new());
+
+        assert_eq!(launch.asio.device_hint.as_deref(), Some("Custom ASIO"));
+        assert_eq!(launch.asio.input_channel, 3);
+        assert_eq!(launch.asio.output_mode, OutputMode::Wasapi);
+        assert_eq!(launch.asio.output_device_hint.as_deref(), Some("INZONE H9"));
+        assert_eq!(launch.dsp.nam_path, Some(PathBuf::from("saved/amp.nam")));
+        assert_eq!(launch.dsp.ir_path, Some(PathBuf::from("saved/cab.wav")));
+        assert_eq!(launch.initial_tone.input_gain_db, 5.0);
+        assert_eq!(launch.initial_tone.output_volume_db, -3.5);
+        assert!(launch.initial_tone.gate_enabled);
+        assert_eq!(launch.initial_preset_name.as_deref(), Some("SavedTone"));
+        assert_eq!(launch.dsp.ir_partition_size, 256);
+        assert!(launch.dsp.ir_normalize);
+        assert!(launch.ui.show_tuner);
+    }
+
+    #[test]
+    fn cli_flags_and_preset_override_saved_config() {
+        let mut saved = AppConfig::default();
+        saved.audio.device_hint = Some("Saved ASIO".to_string());
+        saved.audio.input_channel = 2;
+        saved.audio.output_mode = OutputMode::Asio;
+        saved.tone.nam_path = Some(PathBuf::from("saved/amp.nam"));
+        saved.tone.input_gain_db = 2.0;
+        saved.tone.output_volume_db = -1.0;
+
+        let mut cli_preset = Preset::default();
+        cli_preset.nam_path = Some(PathBuf::from("preset/amp.nam"));
+        cli_preset.ir_path = Some(PathBuf::from("preset/cab.wav"));
+        cli_preset.input_gain_db = 7.0;
+        cli_preset.delay_enabled = true;
+
+        let cli = parse_args_from([
+            "--device",
+            "CLI ASIO",
+            "--channel",
+            "1",
+            "--output-device",
+            "Headset",
+            "--nam",
+            "cli/override.nam",
+            "--output-volume",
+            "-6.0",
+            "--bypass-ir",
+        ])
+        .unwrap();
+
+        let launch = resolve_gui_launch_config(
+            Some(saved),
+            &cli,
+            Some((cli_preset, "MyPreset".to_string())),
+            None,
+            Vec::new(),
+        );
+
+        assert_eq!(launch.asio.device_hint.as_deref(), Some("CLI ASIO"));
+        assert_eq!(launch.asio.input_channel, 0);
+        assert_eq!(launch.asio.output_mode, OutputMode::Wasapi);
+        assert_eq!(launch.asio.output_device_hint.as_deref(), Some("Headset"));
+        // Individual CLI --nam overrides --preset nam_path; --preset ir_path overrides saved
+        assert_eq!(launch.dsp.nam_path, Some(PathBuf::from("cli/override.nam")));
+        assert_eq!(launch.dsp.ir_path, Some(PathBuf::from("preset/cab.wav")));
+        assert_eq!(launch.initial_tone.input_gain_db, 7.0);
+        assert_eq!(launch.initial_tone.output_volume_db, -6.0);
+        assert!(launch.initial_tone.ir_bypass);
+        assert!(launch.initial_tone.delay_enabled);
+        assert_eq!(launch.initial_preset_name.as_deref(), Some("MyPreset"));
     }
 }

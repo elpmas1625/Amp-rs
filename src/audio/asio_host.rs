@@ -6,6 +6,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, FromSample, I24, SampleFormat, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::dsp::processor::{Processor, ProcessorConfig, ProcessorSummary};
@@ -30,7 +31,8 @@ const OUTPUT_MONO_SCRATCH_CAPACITY: usize = 4096;
 const TUNER_RING_BUFFER_CAPACITY: usize = 8192;
 
 /// Output backend selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OutputMode {
     /// Output via the same ASIO device as input (lowest latency, recommended for wired headphones on AG03).
     #[default]
