@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -12,11 +12,11 @@ use crate::audio::asio_host::{
 };
 use crate::dsp::effects::{DelayParams, EqParams, NoiseGateParams, ReverbParams};
 use crate::dsp::processor::{
-    CabIrSummary, CabStage, NamModelSummary, NamStage, ProcessorConfig, build_cab_stage,
-    build_nam_stage,
+    CabIrSummary, CabStage, MAX_PEDAL_SLOTS, NamModelSummary, NamStage, PedalSlotParams,
+    PedalStage, ProcessorConfig, build_cab_stage, build_nam_stage, build_pedal_stage,
 };
 use crate::dsp::tuner::{GuitarTuner, TunerReading};
-use crate::preset::{PRESET_FORMAT_VERSION, Preset};
+use crate::preset::{PRESET_FORMAT_VERSION, PedalPresetSlot, Preset};
 use crate::state::{DspCommand, SharedState};
 
 /// Initial configuration passed from CLI arguments into the GUI application.
@@ -42,6 +42,18 @@ enum LoadResult {
         path: PathBuf,
         outcome: anyhow::Result<(Box<CabStage>, CabIrSummary)>,
     },
+    Pedal {
+        slot: usize,
+        path: PathBuf,
+        outcome: anyhow::Result<(Box<PedalStage>, NamModelSummary)>,
+    },
+}
+
+/// Entry discovered in the user's pedal/effector library folder.
+#[derive(Debug, Clone)]
+struct PedalLibraryEntry {
+    display_name: String,
+    path: PathBuf,
 }
 
 /// Smoothed peak meter with peak-hold and latched clip indicator.
@@ -167,6 +179,16 @@ pub struct AmpApp {
     active_preset_name: Option<String>,
     preset_status: Option<String>,
 
+    // Phase 5 External Pedal / Effector state
+    pedals: [PedalSlotParams; MAX_PEDAL_SLOTS],
+    pedal_summaries: [Option<NamModelSummary>; MAX_PEDAL_SLOTS],
+    loading_pedals: [bool; MAX_PEDAL_SLOTS],
+    selected_pedal_slot: usize,
+    pedal_folder: Option<PathBuf>,
+    pedal_library: Vec<PedalLibraryEntry>,
+    pedal_filter: String,
+    show_pedal_library: bool,
+
     // Active model / IR metadata & async loading state
     nam_summary: Option<NamModelSummary>,
     cab_summary: Option<CabIrSummary>,
@@ -195,6 +217,8 @@ impl AmpApp {
             output_volume_db,
             amp_bypass,
             ir_bypass,
+            pedals,
+            pedal_folder,
             gate,
             eq,
             delay,
@@ -208,11 +232,24 @@ impl AmpApp {
             if dsp.ir_path.is_none() {
                 dsp.ir_path = preset.ir_path.clone();
             }
+            let mut pedal_params = [PedalSlotParams::default(); MAX_PEDAL_SLOTS];
+            for (idx, slot) in preset.pedals.iter().take(MAX_PEDAL_SLOTS).enumerate() {
+                pedal_params[idx] = PedalSlotParams {
+                    enabled: slot.enabled,
+                    level_db: slot.level_db,
+                    mix: slot.mix,
+                };
+                if dsp.pedal_paths[idx].is_none() {
+                    dsp.pedal_paths[idx] = slot.path.clone();
+                }
+            }
             (
                 preset.input_gain_db,
                 preset.output_volume_db,
                 preset.amp_bypass,
                 preset.ir_bypass,
+                pedal_params,
+                preset.pedal_folder.clone(),
                 NoiseGateParams {
                     enabled: preset.gate_enabled,
                     threshold_db: preset.gate_threshold_db,
@@ -243,6 +280,8 @@ impl AmpApp {
                 launch.output_volume_db,
                 launch.amp_bypass,
                 launch.ir_bypass,
+                [PedalSlotParams::default(); MAX_PEDAL_SLOTS],
+                None,
                 NoiseGateParams::default(),
                 EqParams::default(),
                 DelayParams::default(),
@@ -252,6 +291,14 @@ impl AmpApp {
         };
 
         // Ensure paths that no longer exist on disk don't prevent startup.
+        for (idx, maybe_path) in dsp_config.pedal_paths.iter_mut().enumerate() {
+            if let Some(p) = maybe_path.as_ref()
+                && !p.exists()
+            {
+                warn!(slot = idx + 1, path = %p.display(), "Initial pedal path does not exist; skipping");
+                *maybe_path = None;
+            }
+        }
         if let Some(ref p) = dsp_config.nam_path
             && !p.exists()
         {
@@ -264,6 +311,15 @@ impl AmpApp {
             warn!(path = %p.display(), "Initial IR path does not exist; skipping");
             dsp_config.ir_path = None;
         }
+
+        let resolved_pedal_folder = pedal_folder
+            .filter(|p| p.is_dir())
+            .or_else(Self::default_pedal_dir);
+        let pedal_library = resolved_pedal_folder
+            .as_deref()
+            .map(scan_pedal_folder)
+            .unwrap_or_default();
+        let show_pedal_library = !pedal_library.is_empty();
 
         let asio_devices = list_asio_devices().unwrap_or_default();
         let wasapi_devices = list_wasapi_output_devices().unwrap_or_default();
@@ -295,6 +351,14 @@ impl AmpApp {
             last_tuner_reading_time: None,
             active_preset_name: launch.initial_preset_name,
             preset_status: None,
+            pedals,
+            pedal_summaries: std::array::from_fn(|_| None),
+            loading_pedals: [false; MAX_PEDAL_SLOTS],
+            selected_pedal_slot: 0,
+            pedal_folder: resolved_pedal_folder,
+            pedal_library,
+            pedal_filter: String::new(),
+            show_pedal_library,
             nam_summary: None,
             cab_summary: None,
             loading_nam: false,
@@ -320,6 +384,12 @@ impl AmpApp {
         self.state.set_amp_bypass(self.amp_bypass);
         self.state.set_ir_bypass(self.ir_bypass);
 
+        for (idx, p) in self.pedals.iter().enumerate() {
+            self.state.set_pedal_enabled(idx, p.enabled);
+            self.state.set_pedal_level_db(idx, p.level_db);
+            self.state.set_pedal_mix(idx, p.mix);
+        }
+
         self.state.set_gate_enabled(self.gate.enabled);
         self.state.set_gate_threshold_db(self.gate.threshold_db);
 
@@ -342,6 +412,15 @@ impl AmpApp {
     }
 
     fn build_current_preset(&self) -> Preset {
+        let pedals = (0..MAX_PEDAL_SLOTS)
+            .map(|i| PedalPresetSlot {
+                path: self.dsp_config.pedal_paths[i].clone(),
+                enabled: self.pedals[i].enabled,
+                level_db: self.pedals[i].level_db,
+                mix: self.pedals[i].mix,
+            })
+            .collect();
+
         Preset {
             version: PRESET_FORMAT_VERSION,
             nam_path: self.dsp_config.nam_path.clone(),
@@ -350,6 +429,8 @@ impl AmpApp {
             output_volume_db: self.output_volume_db,
             amp_bypass: self.amp_bypass,
             ir_bypass: self.ir_bypass,
+            pedals,
+            pedal_folder: self.pedal_folder.clone(),
             gate_enabled: self.gate.enabled,
             gate_threshold_db: self.gate.threshold_db,
             eq_enabled: self.eq.enabled,
@@ -466,7 +547,36 @@ impl AmpApp {
 
         self.active_preset_name = preset_name;
         self.load_error = None;
+
+        // Restore pedal slot parameters
+        for idx in 0..MAX_PEDAL_SLOTS {
+            self.pedals[idx] = preset
+                .pedals
+                .get(idx)
+                .map(|s| PedalSlotParams {
+                    enabled: s.enabled,
+                    level_db: s.level_db,
+                    mix: s.mix,
+                })
+                .unwrap_or_default();
+        }
+        if let Some(folder) = preset.pedal_folder.filter(|p| p.is_dir()) {
+            self.pedal_folder = Some(folder);
+            self.rescan_pedal_folder();
+        }
+
         self.sync_all_params_to_state();
+
+        // Hot-swap pedal models if changed
+        for idx in 0..MAX_PEDAL_SLOTS {
+            let target_path = preset.pedals.get(idx).and_then(|s| s.path.clone());
+            if target_path != self.dsp_config.pedal_paths[idx] {
+                match target_path {
+                    Some(path) => self.spawn_load_pedal(idx, path),
+                    None => self.clear_pedal(idx),
+                }
+            }
+        }
 
         // Hot-swap NAM model if changed
         if preset.nam_path != self.dsp_config.nam_path {
@@ -507,6 +617,7 @@ impl AmpApp {
 
         match AsioHost::start(&self.asio_config, &self.dsp_config, Arc::clone(&self.state)) {
             Ok(host) => {
+                self.pedal_summaries = host.info.dsp_summary.pedals.clone();
                 self.nam_summary = host.info.dsp_summary.nam_model.clone();
                 self.cab_summary = host.info.dsp_summary.cab_ir.clone();
                 self.host = Some(host);
@@ -533,6 +644,137 @@ impl AmpApp {
             std::fs::canonicalize(candidate).ok()
         } else {
             None
+        }
+    }
+
+    fn default_pedal_dir() -> Option<PathBuf> {
+        let candidate = PathBuf::from("assets").join("pedals");
+        if candidate.is_dir() {
+            std::fs::canonicalize(candidate).ok()
+        } else {
+            None
+        }
+    }
+
+    fn pick_pedal_folder(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Select Pedal / Effector Folder (.nam / .namb)");
+        if let Some(dir) = self
+            .pedal_folder
+            .clone()
+            .filter(|p| p.is_dir())
+            .or_else(Self::default_pedal_dir)
+            .or_else(Self::initial_asset_dir)
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(folder) = dialog.pick_folder() else {
+            return;
+        };
+        self.pedal_folder = Some(folder);
+        self.rescan_pedal_folder();
+        self.show_pedal_library = true;
+    }
+
+    fn rescan_pedal_folder(&mut self) {
+        if let Some(ref dir) = self.pedal_folder {
+            self.pedal_library = scan_pedal_folder(dir);
+        } else {
+            self.pedal_library.clear();
+        }
+    }
+
+    fn pick_and_load_pedal(&mut self, slot: usize) {
+        if slot >= MAX_PEDAL_SLOTS {
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(format!("Select Pedal / Effector (.nam / .namb) for Slot {}", slot + 1))
+            .add_filter("NAM Pedal Model", &["nam", "namb"]);
+
+        if let Some(dir) = self.dsp_config.pedal_paths[slot]
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_path_buf())
+            .or_else(|| self.pedal_folder.clone().filter(|p| p.is_dir()))
+            .or_else(Self::default_pedal_dir)
+            .or_else(Self::initial_asset_dir)
+        {
+            dialog = dialog.set_directory(dir);
+        }
+
+        let Some(path) = dialog.pick_file() else {
+            return;
+        };
+
+        self.spawn_load_pedal(slot, path);
+    }
+
+    fn spawn_load_pedal(&mut self, slot: usize, path: PathBuf) {
+        if slot >= MAX_PEDAL_SLOTS {
+            return;
+        }
+        self.loading_pedals[slot] = true;
+        self.load_error = None;
+
+        let host_sr = self.active_sample_rate();
+        let tx = self.load_tx.clone();
+        std::thread::spawn(move || {
+            let outcome = build_pedal_stage(&path, host_sr);
+            let _ = tx.send(LoadResult::Pedal {
+                slot,
+                path,
+                outcome,
+            });
+        });
+    }
+
+    fn clear_pedal(&mut self, slot: usize) {
+        if slot >= MAX_PEDAL_SLOTS {
+            return;
+        }
+        self.dsp_config.pedal_paths[slot] = None;
+        self.pedal_summaries[slot] = None;
+        self.loading_pedals[slot] = false;
+        self.load_error = None;
+
+        if let Some(ref mut host) = self.host
+            && host
+                .send_dsp_command(DspCommand::SetPedal { slot, stage: None })
+                .is_err()
+        {
+            warn!(slot = slot + 1, "DSP command queue full while clearing pedal");
+            self.load_error = Some("DSP command queue is busy; try again.".to_string());
+        }
+    }
+
+    fn swap_pedal_slots(&mut self, a: usize, b: usize) {
+        if a >= MAX_PEDAL_SLOTS || b >= MAX_PEDAL_SLOTS || a == b {
+            return;
+        }
+        self.dsp_config.pedal_paths.swap(a, b);
+        self.pedals.swap(a, b);
+        self.pedal_summaries.swap(a, b);
+        self.loading_pedals.swap(a, b);
+
+        for idx in [a, b] {
+            self.state.set_pedal_enabled(idx, self.pedals[idx].enabled);
+            self.state.set_pedal_level_db(idx, self.pedals[idx].level_db);
+            self.state.set_pedal_mix(idx, self.pedals[idx].mix);
+        }
+
+        if self.selected_pedal_slot == a {
+            self.selected_pedal_slot = b;
+        } else if self.selected_pedal_slot == b {
+            self.selected_pedal_slot = a;
+        }
+
+        if let Some(ref mut host) = self.host
+            && host.send_dsp_command(DspCommand::SwapPedals(a, b)).is_err()
+        {
+            warn!("DSP command queue full while swapping pedal slots");
+            self.load_error = Some("DSP command queue is busy; try again.".to_string());
         }
     }
 
@@ -690,6 +932,43 @@ impl AmpApp {
                         }
                     }
                 }
+                LoadResult::Pedal {
+                    slot,
+                    path,
+                    outcome,
+                } => {
+                    if slot < MAX_PEDAL_SLOTS {
+                        self.loading_pedals[slot] = false;
+                        match outcome {
+                            Ok((stage, summary)) => {
+                                self.dsp_config.pedal_paths[slot] = Some(path);
+                                self.pedal_summaries[slot] = Some(summary);
+                                self.load_error = None;
+                                if let Some(ref mut host) = self.host {
+                                    if let Err(cmd) = host.send_dsp_command(DspCommand::SetPedal {
+                                        slot,
+                                        stage: Some(stage),
+                                    }) {
+                                        drop(cmd);
+                                        self.load_error = Some(
+                                            "Audio thread queue full; could not swap pedal model."
+                                                .to_string(),
+                                        );
+                                    }
+                                } else {
+                                    drop(stage);
+                                }
+                            }
+                            Err(err) => {
+                                error!(slot = slot + 1, error = %err, "Failed to load pedal model");
+                                self.load_error = Some(format!(
+                                    "Pedal Slot {} load failed: {err:#}",
+                                    slot + 1
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -785,7 +1064,7 @@ impl AmpApp {
             let subtitle = if let Some(ref name) = self.active_preset_name {
                 format!("Preset: {name}")
             } else {
-                "NAM · Cab IR · FX · Tuner".to_string()
+                "Pedals · NAM · Cab IR · FX · Tuner".to_string()
             };
             ui.label(
                 RichText::new(subtitle)
@@ -1241,6 +1520,390 @@ impl AmpApp {
             });
     }
 
+    fn render_pedalboard_card(&mut self, ui: &mut egui::Ui) {
+        let active_count = (0..MAX_PEDAL_SLOTS)
+            .filter(|&i| self.pedal_summaries[i].is_some() && self.pedals[i].enabled)
+            .count();
+
+        let mut action_load_dialog: Option<usize> = None;
+        let mut action_clear: Option<usize> = None;
+        let mut action_swap: Option<(usize, usize)> = None;
+        let mut action_quick_load: Option<(usize, PathBuf)> = None;
+
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(28, 31, 38))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("PRE-AMP PEDALS / EFFECTORS (.nam / .namb)")
+                            .strong()
+                            .size(14.0),
+                    );
+                    if active_count > 0 {
+                        status_pill(
+                            ui,
+                            &format!("{active_count} ACTIVE"),
+                            Color32::from_rgb(38, 145, 80),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let lib_label = if self.show_pedal_library {
+                            "Library ▲"
+                        } else {
+                            "Library ▼"
+                        };
+                        if ui.button(lib_label).clicked() {
+                            self.show_pedal_library = !self.show_pedal_library;
+                        }
+                        if self.pedal_folder.is_some() && ui.button("Rescan").clicked() {
+                            self.rescan_pedal_folder();
+                        }
+                        if ui.button("Folder...").clicked() {
+                            self.pick_pedal_folder();
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                for slot in 0..MAX_PEDAL_SLOTS {
+                    let is_selected = self.selected_pedal_slot == slot;
+                    let is_loaded = self.pedal_summaries[slot].is_some();
+                    let is_loading = self.loading_pedals[slot];
+                    let enabled = self.pedals[slot].enabled;
+
+                    let border_color = if is_selected {
+                        Color32::from_rgb(90, 155, 230)
+                    } else {
+                        Color32::from_rgb(48, 52, 62)
+                    };
+
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(22, 25, 31))
+                        .stroke(Stroke::new(if is_selected { 1.5_f32 } else { 1.0_f32 }, border_color))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let slot_label = format!("Slot {}", slot + 1);
+                                if ui
+                                    .selectable_label(
+                                        is_selected,
+                                        RichText::new(slot_label).strong().size(12.5),
+                                    )
+                                    .on_hover_text("Select target slot for quick-select library")
+                                    .clicked()
+                                {
+                                    self.selected_pedal_slot = slot;
+                                }
+
+                                if is_loading {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Loading pedal...")
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(120, 190, 255)),
+                                    );
+                                } else if let Some(ref summary) = self.pedal_summaries[slot] {
+                                    let name_color = if enabled {
+                                        Color32::from_rgb(245, 195, 110)
+                                    } else {
+                                        Color32::from_gray(130)
+                                    };
+                                    ui.label(
+                                        RichText::new(&summary.file_name)
+                                            .strong()
+                                            .size(13.0)
+                                            .color(name_color),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("Empty")
+                                            .italics()
+                                            .size(12.0)
+                                            .color(Color32::from_gray(120)),
+                                    );
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let (toggle_text, toggle_bg, toggle_fg) =
+                                            if enabled && is_loaded {
+                                                (
+                                                    "ON",
+                                                    Color32::from_rgb(38, 145, 80),
+                                                    Color32::WHITE,
+                                                )
+                                            } else if enabled {
+                                                (
+                                                    "ON",
+                                                    Color32::from_rgb(55, 72, 62),
+                                                    Color32::from_gray(190),
+                                                )
+                                            } else {
+                                                (
+                                                    "BYPASS",
+                                                    Color32::from_rgb(52, 56, 66),
+                                                    Color32::from_gray(160),
+                                                )
+                                            };
+                                        let toggle_btn = egui::Button::new(
+                                            RichText::new(toggle_text)
+                                                .strong()
+                                                .size(11.0)
+                                                .color(toggle_fg),
+                                        )
+                                        .fill(toggle_bg)
+                                        .min_size(Vec2::new(56.0, 20.0));
+                                        if ui.add(toggle_btn).clicked() {
+                                            self.pedals[slot].enabled = !self.pedals[slot].enabled;
+                                            self.state
+                                                .set_pedal_enabled(slot, self.pedals[slot].enabled);
+                                        }
+
+                                        if ui
+                                            .add_enabled(
+                                                is_loaded && !is_loading,
+                                                egui::Button::new("Clear").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            action_clear = Some(slot);
+                                        }
+
+                                        if ui
+                                            .add_enabled(
+                                                !is_loading,
+                                                egui::Button::new("Load...").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            action_load_dialog = Some(slot);
+                                        }
+
+                                        if slot + 1 < MAX_PEDAL_SLOTS
+                                            && ui
+                                                .add_enabled(
+                                                    !is_loading && !self.loading_pedals[slot + 1],
+                                                    egui::Button::new("↓").small(),
+                                                )
+                                                .on_hover_text("Move pedal down in chain")
+                                                .clicked()
+                                        {
+                                            action_swap = Some((slot, slot + 1));
+                                        }
+
+                                        if slot > 0
+                                            && ui
+                                                .add_enabled(
+                                                    !is_loading && !self.loading_pedals[slot - 1],
+                                                    egui::Button::new("↑").small(),
+                                                )
+                                                .on_hover_text("Move pedal up in chain")
+                                                .clicked()
+                                        {
+                                            action_swap = Some((slot - 1, slot));
+                                        }
+                                    },
+                                );
+                            });
+
+                            if let Some(ref summary) = self.pedal_summaries[slot] {
+                                ui.add_space(4.0);
+                                let resample_text = if summary.resampled {
+                                    format!(
+                                        " · Resampled -> {} Hz (+{} smp)",
+                                        self.active_sample_rate(),
+                                        summary.resampler_latency_samples
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} ({}) · {} Hz{resample_text}",
+                                        summary.architecture,
+                                        summary.topology,
+                                        summary.model_sample_rate
+                                    ))
+                                    .size(11.0)
+                                    .color(Color32::from_gray(145)),
+                                );
+
+                                ui.add_space(4.0);
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([46.0, 18.0], egui::Label::new("Level"));
+                                        let lvl_slider = egui::Slider::new(
+                                            &mut self.pedals[slot].level_db,
+                                            -24.0..=24.0,
+                                        )
+                                        .suffix(" dB")
+                                        .fixed_decimals(1);
+                                        if ui.add_sized([155.0, 18.0], lvl_slider).changed() {
+                                            self.state.set_pedal_level_db(
+                                                slot,
+                                                self.pedals[slot].level_db,
+                                            );
+                                        }
+                                        if ui.small_button("0 dB").clicked() {
+                                            self.pedals[slot].level_db = 0.0;
+                                            self.state.set_pedal_level_db(slot, 0.0);
+                                        }
+
+                                        ui.add_space(10.0);
+                                        ui.add_sized([34.0, 18.0], egui::Label::new("Mix"));
+                                        let mut mix_pct = self.pedals[slot].mix * 100.0;
+                                        let mix_slider =
+                                            egui::Slider::new(&mut mix_pct, 0.0..=100.0)
+                                                .suffix(" %")
+                                                .fixed_decimals(0);
+                                        if ui
+                                            .add_sized(
+                                                [(ui.available_width() - 8.0).max(90.0), 18.0],
+                                                mix_slider,
+                                            )
+                                            .changed()
+                                        {
+                                            self.pedals[slot].mix = mix_pct / 100.0;
+                                            self.state
+                                                .set_pedal_mix(slot, self.pedals[slot].mix);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+
+                    if slot + 1 < MAX_PEDAL_SLOTS {
+                        ui.add_space(5.0);
+                    }
+                }
+
+                // Quick-Select Pedal Folder Browser
+                if self.show_pedal_library {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if let Some(ref folder) = self.pedal_folder {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Library -> Slot {} ({} files)",
+                                    self.selected_pedal_slot + 1,
+                                    self.pedal_library.len()
+                                ))
+                                .strong()
+                                .size(12.0),
+                            );
+                            ui.label(
+                                RichText::new(folder.display().to_string())
+                                    .size(11.0)
+                                    .color(Color32::from_gray(135)),
+                            );
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Filter:");
+                            ui.add_sized(
+                                [(ui.available_width() - 56.0).max(120.0), 20.0],
+                                egui::TextEdit::singleline(&mut self.pedal_filter)
+                                    .hint_text("Filter pedal models by filename..."),
+                            );
+                            if !self.pedal_filter.is_empty() && ui.small_button("×").clicked() {
+                                self.pedal_filter.clear();
+                            }
+                        });
+
+                        ui.add_space(4.0);
+
+                        let filter_lower = self.pedal_filter.to_ascii_lowercase();
+                        let active_slot_path =
+                            self.dsp_config.pedal_paths[self.selected_pedal_slot].as_ref();
+
+                        if self.pedal_library.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "No .nam / .namb files found in the selected folder.",
+                                )
+                                .italics()
+                                .size(12.0)
+                                .color(Color32::from_gray(140)),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("pedal_library_scroll")
+                                .max_height(165.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    let mut shown = 0usize;
+                                    for entry in &self.pedal_library {
+                                        if !filter_lower.is_empty()
+                                            && !entry
+                                                .display_name
+                                                .to_ascii_lowercase()
+                                                .contains(&filter_lower)
+                                        {
+                                            continue;
+                                        }
+                                        shown += 1;
+                                        let is_current = active_slot_path
+                                            .is_some_and(|p| p == &entry.path);
+                                        if ui
+                                            .selectable_label(is_current, &entry.display_name)
+                                            .clicked()
+                                        {
+                                            action_quick_load =
+                                                Some((self.selected_pedal_slot, entry.path.clone()));
+                                        }
+                                    }
+                                    if shown == 0 {
+                                        ui.label(
+                                            RichText::new("No matching pedal files.")
+                                                .italics()
+                                                .size(12.0)
+                                                .color(Color32::from_gray(140)),
+                                        );
+                                    }
+                                });
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Select a folder containing your .nam / .namb pedal files for 1-click loading, or use Load... on any slot.",
+                            )
+                            .italics()
+                            .size(12.0)
+                            .color(Color32::from_gray(145)),
+                        );
+                    }
+                }
+            });
+
+        if let Some(slot) = action_load_dialog {
+            self.selected_pedal_slot = slot;
+            self.pick_and_load_pedal(slot);
+        }
+        if let Some(slot) = action_clear {
+            self.clear_pedal(slot);
+        }
+        if let Some((a, b)) = action_swap {
+            self.swap_pedal_slots(a, b);
+        }
+        if let Some((slot, path)) = action_quick_load {
+            if !self.pedals[slot].enabled {
+                self.pedals[slot].enabled = true;
+                self.state.set_pedal_enabled(slot, true);
+            }
+            self.spawn_load_pedal(slot, path);
+        }
+    }
+
     fn render_model_cards(&mut self, ui: &mut egui::Ui) {
         if let Some(ref err) = self.load_error {
             let mut dismiss = false;
@@ -1672,7 +2335,11 @@ impl eframe::App for AmpApp {
         self.update_tuner();
 
         // 4. Request smooth 60 FPS repaints while audio or loading is active.
-        if self.host.is_some() || self.loading_nam || self.loading_cab {
+        if self.host.is_some()
+            || self.loading_nam
+            || self.loading_cab
+            || self.loading_pedals.iter().any(|&l| l)
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
@@ -1693,6 +2360,8 @@ impl eframe::App for AmpApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        self.render_pedalboard_card(ui);
+                        ui.add_space(8.0);
                         self.render_model_cards(ui);
                         ui.add_space(8.0);
                         self.render_gate_and_eq_card(ui);
@@ -1852,6 +2521,51 @@ fn configure_visuals_and_fonts(ctx: &egui::Context) {
             }
             ctx.set_fonts(fonts);
             break;
+        }
+    }
+}
+
+/// Scans `root` (and subdirectories up to depth 2) for `.nam` / `.namb` pedal files.
+fn scan_pedal_folder(root: &Path) -> Vec<PedalLibraryEntry> {
+    let mut entries = Vec::new();
+    collect_pedal_files(root, root, 0, 2, &mut entries);
+    entries.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+    });
+    entries
+}
+
+fn collect_pedal_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<PedalLibraryEntry>,
+) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if depth < max_depth {
+                collect_pedal_files(root, &path, depth + 1, max_depth, out);
+            }
+        } else if path.is_file() {
+            let is_nam = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("nam") || ext.eq_ignore_ascii_case("namb"));
+            if is_nam {
+                let display_name = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push(PedalLibraryEntry { display_name, path });
+            }
         }
     }
 }

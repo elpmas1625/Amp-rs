@@ -25,13 +25,36 @@ pub const DEFAULT_IR_PARTITION_SIZE: usize = 64;
 /// Any larger host callback block is automatically split into chunks of this size.
 const MAX_PROCESS_BLOCK: usize = 4096;
 
-/// Short fade-in length (in samples) applied after hot-swapping a NAM model or cabinet IR
+/// Short fade-in length (in samples) applied after hot-swapping a NAM model, pedal, or cabinet IR
 /// to suppress click/pop transients (~1.33 ms @ 48 kHz).
 const SWAP_FADE_SAMPLES: usize = 64;
+
+/// Maximum number of pre-amp external pedal/effector slots (fixed-size for zero RT allocations).
+pub const MAX_PEDAL_SLOTS: usize = 3;
+
+/// Real-time parameters for a single pre-amp pedal/effector slot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PedalSlotParams {
+    pub enabled: bool,
+    pub level_db: f32,
+    pub mix: f32,
+}
+
+impl Default for PedalSlotParams {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            level_db: 0.0,
+            mix: 1.0,
+        }
+    }
+}
 
 /// Configuration used off the real-time thread to construct a [`Processor`].
 #[derive(Debug, Clone)]
 pub struct ProcessorConfig {
+    /// Optional paths to pre-amp pedal/effector `.nam` / `.namb` files.
+    pub pedal_paths: [Option<PathBuf>; MAX_PEDAL_SLOTS],
     /// Optional path to a `.nam` (JSON) or `.namb` (binary) Neural Amp Modeler file.
     pub nam_path: Option<PathBuf>,
     /// Optional path to a mono `.wav` speaker cabinet impulse response file.
@@ -45,6 +68,7 @@ pub struct ProcessorConfig {
 impl Default for ProcessorConfig {
     fn default() -> Self {
         Self {
+            pedal_paths: std::array::from_fn(|_| None),
             nam_path: None,
             ir_path: None,
             ir_partition_size: DEFAULT_IR_PARTITION_SIZE,
@@ -60,6 +84,7 @@ pub struct DspParams {
     pub output_volume_db: f32,
     pub amp_bypass: bool,
     pub ir_bypass: bool,
+    pub pedals: [PedalSlotParams; MAX_PEDAL_SLOTS],
     pub gate: NoiseGateParams,
     pub eq: EqParams,
     pub delay: DelayParams,
@@ -95,6 +120,7 @@ pub struct CabIrSummary {
 /// Summary of active DSP stages for CLI/UI display.
 #[derive(Debug, Clone, Default)]
 pub struct ProcessorSummary {
+    pub pedals: [Option<NamModelSummary>; MAX_PEDAL_SLOTS],
     pub nam_model: Option<NamModelSummary>,
     pub cab_ir: Option<CabIrSummary>,
 }
@@ -108,6 +134,77 @@ pub struct NamStage {
     /// Pre-allocated dummy right-channel scratch buffers used only when `resampler.is_some()`.
     dummy_in_r: Vec<f32>,
     dummy_out_r: Vec<f32>,
+}
+
+impl NamStage {
+    /// Runs NAM inference in-place on `chunk` using pre-allocated `work` buffer (`work.len() == chunk.len()`).
+    fn process_in_place(&mut self, chunk: &mut [f32], work: &mut [f32]) {
+        let n = chunk.len();
+        if (self.input_mult_adj - 1.0).abs() > 1e-6 {
+            let adj = self.input_mult_adj;
+            for s in chunk.iter_mut() {
+                *s *= adj;
+            }
+        }
+
+        if let Some(ref mut resampler) = self.resampler {
+            let model = &mut self.model;
+            let dummy_in_r = &self.dummy_in_r[..n];
+            let dummy_out_r = &mut self.dummy_out_r[..n];
+            resampler.process(
+                chunk,
+                dummy_in_r,
+                work,
+                dummy_out_r,
+                |in_l, _in_r, out_l, out_r| {
+                    model.process(in_l, out_l);
+                    out_r.fill(0.0);
+                    in_l.len()
+                },
+            );
+        } else {
+            self.model.process(chunk, work);
+        }
+        chunk.copy_from_slice(work);
+
+        if (self.output_mult_adj - 1.0).abs() > 1e-6 {
+            let adj = self.output_mult_adj;
+            for s in chunk.iter_mut() {
+                *s *= adj;
+            }
+        }
+    }
+}
+
+/// Ready-to-run pre-amp pedal/effector stage (constructed off the audio thread).
+pub enum PedalStage {
+    Nam(Box<NamStage>),
+    #[cfg(test)]
+    MockGain(f32),
+}
+
+impl PedalStage {
+    fn process_in_place(&mut self, chunk: &mut [f32], work: &mut [f32]) {
+        match self {
+            PedalStage::Nam(stage) => stage.process_in_place(chunk, work),
+            #[cfg(test)]
+            PedalStage::MockGain(gain) => {
+                let g = *gain;
+                for s in chunk.iter_mut() {
+                    *s *= g;
+                }
+            }
+        }
+    }
+}
+
+/// Loads and prewarms a `.nam` / `.namb` pedal model off the real-time audio thread.
+pub fn build_pedal_stage(
+    path: &Path,
+    host_sample_rate: u32,
+) -> Result<(Box<PedalStage>, NamModelSummary)> {
+    let (nam_stage, summary) = build_nam_stage(path, host_sample_rate)?;
+    Ok((Box::new(PedalStage::Nam(nam_stage)), summary))
 }
 
 /// Ready-to-run cabinet IR convolution stage (constructed off the audio thread).
@@ -254,19 +351,21 @@ pub fn build_cab_stage(
 /// Audio-thread DSP processing pipeline.
 ///
 /// Signal chain:
-/// `Input Gain -> Noise Gate -> NAM Inference -> 3-Band EQ -> Cabinet IR -> Delay -> Reverb -> Output Volume -> Safety Limiter`
+/// `Input Gain -> Noise Gate -> Pre-Amp Pedal Slots (1..N) -> NAM Inference -> 3-Band EQ -> Cabinet IR -> Delay -> Reverb -> Output Volume -> Safety Limiter`
 ///
 /// All buffers and models are allocated off the audio thread in [`Processor::build`]
 /// or hot-swapped via [`Processor::apply_command`].
 /// [`Processor::process_block`] performs zero heap allocations and zero locks.
 pub struct Processor {
     gate: NoiseGate,
+    pedals: [Option<Box<PedalStage>>; MAX_PEDAL_SLOTS],
     nam: Option<Box<NamStage>>,
     eq: ToneStackEq,
     cab: Option<Box<CabStage>>,
     delay: DelayEffect,
     reverb: ReverbEffect,
     work_buf: Vec<f32>,
+    dry_buf: Vec<f32>,
     summary: ProcessorSummary,
     swap_fade_remaining: usize,
 }
@@ -283,20 +382,32 @@ impl Processor {
         let sr = 48_000;
         Self {
             gate: NoiseGate::new(sr),
+            pedals: std::array::from_fn(|_| None),
             nam: None,
             eq: ToneStackEq::new(sr),
             cab: None,
             delay: DelayEffect::new(sr),
             reverb: ReverbEffect::new(sr),
             work_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
+            dry_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
             summary: ProcessorSummary::default(),
             swap_fade_remaining: 0,
         }
     }
 
-    /// Loads and prewarms the configured NAM model and cabinet IR off the audio thread.
+    /// Loads and prewarms the configured pedal models, NAM model, and cabinet IR off the audio thread.
     pub fn build(config: &ProcessorConfig, host_sample_rate: u32) -> Result<Self> {
         let mut summary = ProcessorSummary::default();
+
+        let mut pedals: [Option<Box<PedalStage>>; MAX_PEDAL_SLOTS] =
+            std::array::from_fn(|_| None);
+        for (idx, maybe_path) in config.pedal_paths.iter().enumerate() {
+            if let Some(path) = maybe_path {
+                let (stage, pedal_summary) = build_pedal_stage(path, host_sample_rate)?;
+                summary.pedals[idx] = Some(pedal_summary);
+                pedals[idx] = Some(stage);
+            }
+        }
 
         let nam = if let Some(ref path) = config.nam_path {
             let (stage, nam_summary) = build_nam_stage(path, host_sample_rate)?;
@@ -321,12 +432,14 @@ impl Processor {
 
         Ok(Self {
             gate: NoiseGate::new(host_sample_rate),
+            pedals,
             nam,
             eq: ToneStackEq::new(host_sample_rate),
             cab,
             delay: DelayEffect::new(host_sample_rate),
             reverb: ReverbEffect::new(host_sample_rate),
             work_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
+            dry_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
             summary,
             swap_fade_remaining: 0,
         })
@@ -342,12 +455,14 @@ impl Processor {
             .map_err(|code| anyhow!("CabSimAdapter init failed: {code:?}"))?;
         Ok(Self {
             gate: NoiseGate::new(sr),
+            pedals: std::array::from_fn(|_| None),
             nam: None,
             eq: ToneStackEq::new(sr),
             cab: Some(Box::new(CabStage { adapter })),
             delay: DelayEffect::new(sr),
             reverb: ReverbEffect::new(sr),
             work_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
+            dry_buf: vec![0.0_f32; MAX_PROCESS_BLOCK],
             summary: ProcessorSummary::default(),
             swap_fade_remaining: 0,
         })
@@ -381,6 +496,22 @@ impl Processor {
                 }
                 self.swap_fade_remaining = SWAP_FADE_SAMPLES;
             }
+            DspCommand::SetPedal { slot, stage } => {
+                if slot < MAX_PEDAL_SLOTS {
+                    if let Some(old_pedal) = std::mem::replace(&mut self.pedals[slot], stage) {
+                        let _ = trash_prod.try_push(DspTrash::Pedal(old_pedal));
+                    }
+                    self.swap_fade_remaining = SWAP_FADE_SAMPLES;
+                } else if let Some(unusable) = stage {
+                    let _ = trash_prod.try_push(DspTrash::Pedal(unusable));
+                }
+            }
+            DspCommand::SwapPedals(a, b) => {
+                if a < MAX_PEDAL_SLOTS && b < MAX_PEDAL_SLOTS && a != b {
+                    self.pedals.swap(a, b);
+                    self.swap_fade_remaining = SWAP_FADE_SAMPLES;
+                }
+            }
         }
     }
 
@@ -407,44 +538,37 @@ impl Processor {
             // Stage 1b: Pre-Amp Noise Gate
             self.gate.process_block(chunk, params.gate);
 
+            // Stage 1c: Pre-Amp External Pedal / Effector Slots (serial chain)
+            for (slot_idx, maybe_pedal) in self.pedals.iter_mut().enumerate() {
+                let slot_params = params.pedals[slot_idx];
+                if !slot_params.enabled {
+                    continue;
+                }
+                let Some(pedal) = maybe_pedal.as_mut() else {
+                    continue;
+                };
+
+                let dry = &mut self.dry_buf[..n];
+                dry.copy_from_slice(chunk);
+
+                let work = &mut self.work_buf[..n];
+                pedal.process_in_place(chunk, work);
+
+                let level = db_to_linear(slot_params.level_db);
+                let wet_mix = slot_params.mix.clamp(0.0, 1.0);
+                let dry_mix = 1.0 - wet_mix;
+                for i in 0..n {
+                    let wet = chunk[i] * level;
+                    chunk[i] = dry[i] * dry_mix + wet * wet_mix;
+                }
+            }
+
             // Stage 2: NAM Neural Amp Inference
             if !params.amp_bypass
                 && let Some(ref mut nam) = self.nam
             {
-                if (nam.input_mult_adj - 1.0).abs() > 1e-6 {
-                    let adj = nam.input_mult_adj;
-                    for s in chunk.iter_mut() {
-                        *s *= adj;
-                    }
-                }
-
                 let work = &mut self.work_buf[..n];
-                if let Some(ref mut resampler) = nam.resampler {
-                    let model = &mut nam.model;
-                    let dummy_in_r = &nam.dummy_in_r[..n];
-                    let dummy_out_r = &mut nam.dummy_out_r[..n];
-                    resampler.process(
-                        chunk,
-                        dummy_in_r,
-                        work,
-                        dummy_out_r,
-                        |in_l, _in_r, out_l, out_r| {
-                            model.process(in_l, out_l);
-                            out_r.fill(0.0);
-                            in_l.len()
-                        },
-                    );
-                } else {
-                    nam.model.process(chunk, work);
-                }
-                chunk.copy_from_slice(work);
-
-                if (nam.output_mult_adj - 1.0).abs() > 1e-6 {
-                    let adj = nam.output_mult_adj;
-                    for s in chunk.iter_mut() {
-                        *s *= adj;
-                    }
-                }
+                nam.process_in_place(chunk, work);
             }
 
             // Stage 2b: 3-Band Tone Stack EQ (Bass / Mid / Treble)
@@ -629,5 +753,114 @@ mod tests {
         assert_eq!(block[0], 0.0);
         assert!(block[SWAP_FADE_SAMPLES / 2] > 0.2 && block[SWAP_FADE_SAMPLES / 2] < 0.3);
         assert!((block[SWAP_FADE_SAMPLES] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pedal_slot_applies_effect_level_mix_and_bypass() {
+        let mut proc = Processor::new_passthrough();
+        let (mut ui_handle, mut audio_handle) = create_dsp_queues(8);
+
+        // Insert a 2.0x mock pedal into slot 0.
+        assert!(
+            ui_handle
+                .send_command(DspCommand::SetPedal {
+                    slot: 0,
+                    stage: Some(Box::new(PedalStage::MockGain(2.0))),
+                })
+                .is_ok()
+        );
+        while let Some(cmd) = audio_handle.cmd_cons.try_pop() {
+            proc.apply_command(cmd, &mut audio_handle.trash_prod);
+        }
+        // Drain swap fade-in first.
+        let mut warmup = vec![0.0_f32; SWAP_FADE_SAMPLES];
+        proc.process_block(&mut warmup, &DspParams::default());
+
+        // 1. Active (100% wet, 0 dB level): 0.2 * 2.0 = 0.4
+        let mut buf = [0.2_f32; 8];
+        let mut params = DspParams::default();
+        params.pedals[0] = PedalSlotParams {
+            enabled: true,
+            level_db: 0.0,
+            mix: 1.0,
+        };
+        proc.process_block(&mut buf, &params);
+        assert!((buf[0] - 0.4).abs() < 1e-5, "got {}", buf[0]);
+
+        // 2. 50% dry/wet mix: 0.2 * 0.5 + (0.2 * 2.0) * 0.5 = 0.3
+        let mut buf = [0.2_f32; 8];
+        params.pedals[0].mix = 0.5;
+        proc.process_block(&mut buf, &params);
+        assert!((buf[0] - 0.3).abs() < 1e-5, "got {}", buf[0]);
+
+        // 3. Level boost (+6.0206 dB ~= 2x wet): wet = 0.2 * 2.0 * 2.0 = 0.8
+        let mut buf = [0.2_f32; 8];
+        params.pedals[0].mix = 1.0;
+        params.pedals[0].level_db = 6.0206;
+        proc.process_block(&mut buf, &params);
+        assert!((buf[0] - 0.8).abs() < 1e-3, "got {}", buf[0]);
+
+        // 4. Bypassed: pure dry passthrough = 0.2
+        let mut buf = [0.2_f32; 8];
+        params.pedals[0].enabled = false;
+        proc.process_block(&mut buf, &params);
+        assert!((buf[0] - 0.2).abs() < 1e-6, "got {}", buf[0]);
+    }
+
+    #[test]
+    fn pedal_hot_swap_and_reorder_are_lock_free() {
+        let mut proc = Processor::new_passthrough();
+        let (mut ui_handle, mut audio_handle) = create_dsp_queues(8);
+
+        // Load slot 0 (2.0x) and slot 1 (1.5x)
+        assert!(
+            ui_handle
+                .send_command(DspCommand::SetPedal {
+                    slot: 0,
+                    stage: Some(Box::new(PedalStage::MockGain(2.0))),
+                })
+                .is_ok()
+        );
+        assert!(
+            ui_handle
+                .send_command(DspCommand::SetPedal {
+                    slot: 1,
+                    stage: Some(Box::new(PedalStage::MockGain(1.5))),
+                })
+                .is_ok()
+        );
+        while let Some(cmd) = audio_handle.cmd_cons.try_pop() {
+            proc.apply_command(cmd, &mut audio_handle.trash_prod);
+        }
+        assert_eq!(ui_handle.drain_trash(), 0);
+
+        // Drain fade-in and verify serial chaining: 0.2 * 2.0 * 1.5 = 0.6
+        let mut warmup = vec![0.0_f32; SWAP_FADE_SAMPLES];
+        proc.process_block(&mut warmup, &DspParams::default());
+
+        let mut buf = [0.2_f32; 4];
+        proc.process_block(&mut buf, &DspParams::default());
+        assert!((buf[0] - 0.6).abs() < 1e-5, "got {}", buf[0]);
+
+        // Swap slot 0 and slot 1, then replace slot 0 -> old slot 1 (1.5x) moves to trash.
+        assert!(ui_handle.send_command(DspCommand::SwapPedals(0, 1)).is_ok());
+        assert!(
+            ui_handle
+                .send_command(DspCommand::SetPedal {
+                    slot: 0,
+                    stage: None,
+                })
+                .is_ok()
+        );
+        while let Some(cmd) = audio_handle.cmd_cons.try_pop() {
+            proc.apply_command(cmd, &mut audio_handle.trash_prod);
+        }
+        assert_eq!(ui_handle.drain_trash(), 1);
+
+        // First sample after swap starts at 0.0 (fade-in), and after fade-in only slot 1 (2.0x) remains.
+        let mut block = vec![0.2_f32; SWAP_FADE_SAMPLES + 4];
+        proc.process_block(&mut block, &DspParams::default());
+        assert_eq!(block[0], 0.0);
+        assert!((block[SWAP_FADE_SAMPLES] - 0.4).abs() < 1e-5, "got {}", block[SWAP_FADE_SAMPLES]);
     }
 }

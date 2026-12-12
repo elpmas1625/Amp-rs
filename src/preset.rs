@@ -4,8 +4,31 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::dsp::effects::{DelayParams, EqParams, NoiseGateParams, ReverbParams};
+use crate::dsp::processor::{MAX_PEDAL_SLOTS, PedalSlotParams};
 
-pub const PRESET_FORMAT_VERSION: u32 = 1;
+pub const PRESET_FORMAT_VERSION: u32 = 2;
+
+/// Serializable configuration for a single pre-amp pedal/effector slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PedalPresetSlot {
+    pub path: Option<PathBuf>,
+    pub enabled: bool,
+    pub level_db: f32,
+    pub mix: f32,
+}
+
+impl Default for PedalPresetSlot {
+    fn default() -> Self {
+        let p = PedalSlotParams::default();
+        Self {
+            path: None,
+            enabled: p.enabled,
+            level_db: p.level_db,
+            mix: p.mix,
+        }
+    }
+}
 
 /// Serializable amp/effects preset stored as human-readable JSON (`.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -18,6 +41,10 @@ pub struct Preset {
     pub output_volume_db: f32,
     pub amp_bypass: bool,
     pub ir_bypass: bool,
+
+    // Phase 5 External Pedal / Effector slots & library folder
+    pub pedals: Vec<PedalPresetSlot>,
+    pub pedal_folder: Option<PathBuf>,
 
     // Noise Gate
     pub gate_enabled: bool,
@@ -57,6 +84,8 @@ impl Default for Preset {
             output_volume_db: 0.0,
             amp_bypass: false,
             ir_bypass: false,
+            pedals: vec![PedalPresetSlot::default(); MAX_PEDAL_SLOTS],
+            pedal_folder: None,
             gate_enabled: gate.enabled,
             gate_threshold_db: gate.threshold_db,
             eq_enabled: eq.enabled,
@@ -112,6 +141,17 @@ mod tests {
             output_volume_db: -3.0,
             amp_bypass: false,
             ir_bypass: true,
+            pedals: vec![
+                PedalPresetSlot {
+                    path: Some(PathBuf::from("assets/pedals/od.nam")),
+                    enabled: true,
+                    level_db: 3.0,
+                    mix: 0.85,
+                },
+                PedalPresetSlot::default(),
+                PedalPresetSlot::default(),
+            ],
+            pedal_folder: Some(PathBuf::from("assets/pedals")),
             gate_enabled: true,
             gate_threshold_db: -42.0,
             eq_enabled: true,
@@ -141,5 +181,8 @@ mod tests {
         assert!(parsed.gate_enabled);
         assert_eq!(parsed.delay_time_ms, DelayParams::default().time_ms);
         assert_eq!(parsed.reverb_room_size, ReverbParams::default().room_size);
+        assert_eq!(parsed.pedals.len(), MAX_PEDAL_SLOTS);
+        assert!(parsed.pedals.iter().all(|p| p.path.is_none() && p.enabled));
+        assert!(parsed.pedal_folder.is_none());
     }
 }

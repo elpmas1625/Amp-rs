@@ -7,6 +7,7 @@ Windows 環境（YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 等の ASIO オーディ
 ## Features
 
 - **Low-Latency Audio I/O**: ASIO 入力（AG03 / AG06 シリーズ Ch2 Hi-Z 抽出、多チャンネル ASIO デバイスも動的チャンネル選択対応）→ ASIO 出力、または無線ヘッドセット（Sony INZONE H9 等）向けの **ASIO 入力 → WASAPI 出力** ハイブリッドモードに対応。
+- **Pre-Amp External Pedals / Effectors (`.nam` / `.namb`)**: アンプ前段に最大 3 スロットのペダル用 NAM モデルを直列接続可能（スロット別 ON/OFF、Level dB、Dry/Wet Mix、順序入替、フォルダ指定によるワンクリック選択ライブラリ対応）。
 - **Neural Amp Modeler (`.nam` / `.namb`)**: `NeuralAmpModeler-rs` によるリアルタイム推論（サンプルレート不一致時の自動リサンプリング対応）。
 - **Cabinet IR Convolution (`.wav`)**: UPOLS 方式による低遅延キャビネット IR 畳み込み。
 - **Built-in Guitar Effects (Zero-Allocation Pure Rust DSP)**:
@@ -55,13 +56,14 @@ Windows 環境（YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 等の ASIO オーディ
 | `-w, --wasapi-out` | Windows 既定の WASAPI デバイスへ出力 |
 | `-o, --output-device <NAME>` | 指定した WASAPI デバイスへ出力（`--wasapi-out` を自動有効化） |
 | `-p, --preset <PATH>` | 起動時に読み込むプリセットファイル（`.json`） |
+| `--pedal <PATH>` | 起動時に読み込むアンプ前段ペダル `.nam` / `.namb` モデル（最大 3 回指定可） |
 | `-n, --nam <PATH>` | 起動時に読み込む `.nam` / `.namb` モデル |
 | `-i, --ir <PATH>` | 起動時に読み込むキャビネット IR（`.wav`） |
 | `-g, --input-gain <DB>` | 初期 Input Gain (dB) |
 | `-v, --output-volume <DB>` | 初期 Output Volume (dB) |
 | `--cli` | GUI を起動せずヘッドレス CLI モードで実行 |
 
-> **Note**: `.nam` モデルファイルや `.wav` キャビネット IR ファイルは同梱していません。[TONE3000](https://www.tone3000.com/) 等から好みのモデル・IR を入手して読み込んでください。
+> **Note**: `.nam` モデルファイルや `.wav` キャビネット IR ファイルは同梱していません。ご自身のモデル・IR ファイルを用意して読み込んでください。
 
 ### Hardware Setup Example (YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2)
 

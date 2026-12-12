@@ -19,7 +19,7 @@ use crate::audio::asio_host::{
     AsioConfig, AsioHost, DEFAULT_ASIO_DEVICE_HINT, DEFAULT_INPUT_CHANNEL_INDEX, OutputMode,
     list_asio_devices, list_wasapi_output_devices,
 };
-use crate::dsp::processor::{DEFAULT_IR_PARTITION_SIZE, ProcessorConfig};
+use crate::dsp::processor::{DEFAULT_IR_PARTITION_SIZE, MAX_PEDAL_SLOTS, ProcessorConfig};
 use crate::preset::Preset;
 use crate::state::SharedState;
 use crate::ui::app::{AmpApp, GuiLaunchConfig};
@@ -33,6 +33,7 @@ struct CliArgs {
     output_device_hint: Option<String>,
     nam_path: Option<PathBuf>,
     ir_path: Option<PathBuf>,
+    pedal_paths: [Option<PathBuf>; MAX_PEDAL_SLOTS],
     input_gain_db: f32,
     output_volume_db: f32,
     bypass_amp: bool,
@@ -51,6 +52,8 @@ fn parse_args() -> Result<CliArgs> {
     let mut output_device_hint = None;
     let mut nam_path = None;
     let mut ir_path = None;
+    let mut pedal_paths: [Option<PathBuf>; MAX_PEDAL_SLOTS] = std::array::from_fn(|_| None);
+    let mut next_pedal_slot = 0usize;
     let mut input_gain_db: f32 = 0.0;
     let mut output_volume_db: f32 = 0.0;
     let mut bypass_amp = false;
@@ -106,6 +109,18 @@ fn parse_args() -> Result<CliArgs> {
                     .ok_or_else(|| anyhow!("--ir requires a path to a .wav IR file"))?;
                 ir_path = Some(PathBuf::from(value));
             }
+            "--pedal" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--pedal requires a path to a .nam/.namb pedal file"))?;
+                if next_pedal_slot >= MAX_PEDAL_SLOTS {
+                    anyhow::bail!(
+                        "Too many --pedal arguments (maximum {MAX_PEDAL_SLOTS} slots supported)"
+                    );
+                }
+                pedal_paths[next_pedal_slot] = Some(PathBuf::from(value));
+                next_pedal_slot += 1;
+            }
             "--input-gain" | "-g" => {
                 let value = args
                     .next()
@@ -144,7 +159,7 @@ fn parse_args() -> Result<CliArgs> {
             }
             "--help" | "-h" => {
                 println!(
-                    "amp-rs (Phase 4: Windows GUI Guitar Amp Simulator — NAM + IR + FX + Tuner + Presets)\n\n\
+                    "amp-rs (Phase 5: Windows GUI Guitar Amp Simulator — Pedals + NAM + IR + FX + Tuner + Presets)\n\n\
                      USAGE:\n\
                      \x20 amp-rs [OPTIONS]\n\n\
                      MODE OPTIONS:\n\
@@ -157,6 +172,7 @@ fn parse_args() -> Result<CliArgs> {
                      \x20 -o, --output-device <NAME>  Output via matching WASAPI device (implies --wasapi-out)\n\n\
                      DSP / MODEL / PRESET OPTIONS:\n\
                      \x20 -p, --preset <PATH>         Load a saved .json preset on startup\n\
+                     \x20     --pedal <PATH>          Load a pre-amp pedal .nam/.namb file (repeatable up to {MAX_PEDAL_SLOTS} times)\n\
                      \x20 -n, --nam <PATH>            Path to a .nam or .namb Neural Amp Modeler file\n\
                      \x20 -i, --ir <PATH>             Path to a mono .wav speaker cabinet IR file\n\
                      \x20 -g, --input-gain <DB>       Input gain in dB (default: 0.0, range: -48..+48)\n\
@@ -184,6 +200,7 @@ fn parse_args() -> Result<CliArgs> {
         output_device_hint,
         nam_path,
         ir_path,
+        pedal_paths,
         input_gain_db,
         output_volume_db,
         bypass_amp,
@@ -209,6 +226,7 @@ fn run_cli_mode(cli: CliArgs) -> Result<()> {
     };
 
     let dsp_config = ProcessorConfig {
+        pedal_paths: cli.pedal_paths,
         nam_path: cli.nam_path,
         ir_path: cli.ir_path,
         ir_partition_size: cli.ir_partition_size,
@@ -241,6 +259,18 @@ fn run_cli_mode(cli: CliArgs) -> Result<()> {
         println!("  Output Buffer  : {frames} samples (~{one_way_ms:.2} ms)");
     } else {
         println!("  Output Buffer  : {:?}", host.info.buffer_size);
+    }
+
+    for (idx, maybe_pedal) in host.info.dsp_summary.pedals.iter().enumerate() {
+        if let Some(pedal) = maybe_pedal {
+            println!(
+                "  Pedal {} [ACTIVE]: {} ({}, {} Hz)",
+                idx + 1,
+                pedal.file_name,
+                pedal.architecture,
+                pedal.model_sample_rate
+            );
+        }
     }
 
     match &host.info.dsp_summary.nam_model {
@@ -369,6 +399,7 @@ fn main() -> Result<()> {
             output_device_hint: cli.output_device_hint,
         },
         dsp: ProcessorConfig {
+            pedal_paths: cli.pedal_paths,
             nam_path: cli.nam_path,
             ir_path: cli.ir_path,
             ir_partition_size: cli.ir_partition_size,

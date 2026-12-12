@@ -5,7 +5,9 @@ use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::dsp::effects::{DelayParams, EqParams, MAX_DELAY_MS, NoiseGateParams, ReverbParams};
-use crate::dsp::processor::{CabStage, DspParams, NamStage};
+use crate::dsp::processor::{
+    CabStage, DspParams, MAX_PEDAL_SLOTS, NamStage, PedalSlotParams, PedalStage,
+};
 
 /// Default capacity of the lock-free model swap command and trash ring buffers.
 pub const DSP_QUEUE_CAPACITY: usize = 32;
@@ -19,6 +21,13 @@ pub enum DspCommand {
     SetNam(Option<Box<NamStage>>),
     /// Replace the active cabinet IR stage (`None` clears the IR).
     SetCab(Option<Box<CabStage>>),
+    /// Replace a pre-amp pedal/effector slot (`None` clears the slot).
+    SetPedal {
+        slot: usize,
+        stage: Option<Box<PedalStage>>,
+    },
+    /// Swap two pre-amp pedal/effector slots in-place without allocating.
+    SwapPedals(usize, usize),
 }
 
 /// Old DSP stages returned from the audio thread to the UI/main thread for safe deallocation.
@@ -28,6 +37,7 @@ pub enum DspCommand {
 pub enum DspTrash {
     Nam(Box<NamStage>),
     Cab(Box<CabStage>),
+    Pedal(Box<PedalStage>),
 }
 
 /// UI/main-thread endpoints of the lock-free model swap queues.
@@ -78,6 +88,33 @@ pub fn create_dsp_queues(capacity: usize) -> (DspUiHandle, DspAudioHandle) {
     )
 }
 
+#[derive(Debug)]
+struct PedalSlotAtomics {
+    enabled: AtomicBool,
+    level_db: AtomicF32,
+    mix: AtomicF32,
+}
+
+impl PedalSlotAtomics {
+    fn new() -> Self {
+        let defaults = PedalSlotParams::default();
+        Self {
+            enabled: AtomicBool::new(defaults.enabled),
+            level_db: AtomicF32::new(defaults.level_db),
+            mix: AtomicF32::new(defaults.mix),
+        }
+    }
+
+    #[inline]
+    fn read(&self) -> PedalSlotParams {
+        PedalSlotParams {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            level_db: self.level_db.load(Ordering::Relaxed),
+            mix: self.mix.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Lock-free shared state between the audio thread and the main/UI thread.
 ///
 /// All fields use atomic operations so the audio callbacks never block or allocate.
@@ -95,6 +132,9 @@ pub struct SharedState {
     amp_bypass: AtomicBool,
     /// When true, bypasses the cabinet IR convolution.
     ir_bypass: AtomicBool,
+
+    // --- Phase 5 Pre-Amp External Pedal / Effector Slots ---
+    pedals: [PedalSlotAtomics; MAX_PEDAL_SLOTS],
 
     // --- Phase 4 Effects & Tuner parameters ---
     gate_enabled: AtomicBool,
@@ -161,6 +201,7 @@ impl SharedState {
             output_volume_db: AtomicF32::new(0.0),
             amp_bypass: AtomicBool::new(false),
             ir_bypass: AtomicBool::new(false),
+            pedals: std::array::from_fn(|_| PedalSlotAtomics::new()),
             gate_enabled: AtomicBool::new(false),
             gate_threshold_db: AtomicF32::new(-50.0),
             gate_gain: AtomicF32::new(1.0),
@@ -234,6 +275,28 @@ impl SharedState {
     #[inline]
     pub fn set_ir_bypass(&self, bypass: bool) {
         self.ir_bypass.store(bypass, Ordering::Relaxed);
+    }
+
+    // --- Phase 5 Pedal Slots ---
+    #[inline]
+    pub fn set_pedal_enabled(&self, slot: usize, enabled: bool) {
+        if let Some(p) = self.pedals.get(slot) {
+            p.enabled.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn set_pedal_level_db(&self, slot: usize, db: f32) {
+        if let Some(p) = self.pedals.get(slot) {
+            p.level_db.store(db.clamp(-24.0, 24.0), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn set_pedal_mix(&self, slot: usize, mix: f32) {
+        if let Some(p) = self.pedals.get(slot) {
+            p.mix.store(mix.clamp(0.0, 1.0), Ordering::Relaxed);
+        }
     }
 
     // --- Noise Gate ---
@@ -347,6 +410,7 @@ impl SharedState {
             output_volume_db: self.output_volume_db(),
             amp_bypass: self.amp_bypass(),
             ir_bypass: self.ir_bypass(),
+            pedals: std::array::from_fn(|i| self.pedals[i].read()),
             gate: NoiseGateParams {
                 enabled: self.gate_enabled.load(Ordering::Relaxed),
                 threshold_db: self.gate_threshold_db.load(Ordering::Relaxed),
