@@ -35,9 +35,11 @@ Windows 環境（**YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2** 等の ASIO オー�
 > [!TIP]
 > **初めて使う方へ**: YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 の物理スイッチ設定（Hi-Z・`DRY CH 1-2G`・ダイレクトモニタリング回避）から音出し確認・トラブルシューティングまでをまとめた **[📖 AG03 / AG06 クイックスタートガイド](docs/quickstart.md)** をご用意しています。
 
-1. **ドライバー＆本機設定**: Yamaha Steinberg USB Driver（48 kHz / 64〜128 samples 目安）を導入し、AG03 / AG06 の Ch2 (GUITAR / Hi-Z ON) と `DRY CH 1-2G` を設定します。
-2. **起動＆デバイス選択**: `amp-rs.exe` をダブルクリックして起動し、右上の **Audio I/O** から `Yamaha Steinberg USB ASIO` と `Ch 2` を確認します（無線ヘッドセット利用時は `WASAPI` 出力を選択）。
-3. **モデル読み込み＆演奏**: **Load .nam...** と **Load IR (.wav)...** から手元のファイルを読み込めばすぐに演奏できます。設定は終了時に `%APPDATA%\Amp-rs\config.json` へ自動保存され、次回起動時に自動復元されます。
+1. **ダウンロード**: [GitHub Releases](https://github.com/elpmas1625/Amp-rs/releases) から単体実行ファイル（`amp-rs-vX.Y.Z-windows-x86_64.exe`）をダウンロードします（**ZIP 解凍不要**。従来のポータブル版 ZIP も併設しています）。
+2. **ドライバー＆本機設定**: Yamaha Steinberg USB Driver（48 kHz / 64〜128 samples 目安）を導入し、AG03 / AG06 の Ch2 (GUITAR / Hi-Z ON) と `DRY CH 1-2G` を設定します。
+3. **起動＆デバイス選択**: ダウンロードした `.exe` をダブルクリックして起動し、右上の **Audio I/O** から `Yamaha Steinberg USB ASIO` と `Ch 2` を確認します（無線ヘッドセット利用時は `WASAPI` 出力を選択）。
+   - ※ コード署名のないオープンソース配布物のため、初回起動時に Windows SmartScreen（「Windows によって PC が保護されました」）が表示された場合は、**「詳細情報」→「実行」** を選択してください（リリース添付の `SHA256SUMS.txt` でハッシュ検証が可能です）。
+4. **モデル読み込み＆演奏**: **Load .nam...** と **Load IR (.wav)...** から手元のファイルを読み込めばすぐに演奏できます。設定は終了時に `%APPDATA%\Amp-rs\config.json` へ自動保存され、次回起動時に自動復元されます。
 
 ---
 
@@ -105,6 +107,8 @@ Windows 環境（**YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2** 等の ASIO オー�
 | `--bypass-ir` | キャビネット IR をバイパスして起動 |
 | `--ir-partition <N>` | UPOLS IR パーティションサイズ（samples） |
 | `--ir-normalize` | 読み込んだ IR をピーク 1.0 へ正規化 |
+| `--license` | GPL-3.0-only ライセンス本文およびサードパーティ表記を表示して終了 |
+| `-V, --version` | バージョン情報を表示して終了 |
 | `--cli` | GUI を起動せずヘッドレス CLI モードで実行 |
 
 </details>
@@ -145,6 +149,9 @@ cargo build --release
 ## License
 
 This project is licensed under the **GNU General Public License v3.0 (GPL-3.0-only)** — see the [LICENSE](LICENSE) file for details.
+
+- 単体 `.exe` 配布版にも GPL-3.0-only ライセンス本文およびサードパーティ表記を同梱しており、アプリ右上の **About** ボタンまたは `--license` オプションからいつでも閲覧できます。
+- 対応するソースコードは本リポジトリ（[GitHub Releases / Tags](https://github.com/elpmas1625/Amp-rs/releases)）から入手可能です。
 
 ### Third-Party Notices & Trademarks
 

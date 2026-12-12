@@ -220,6 +220,10 @@ pub struct AmpApp {
     pub(super) show_optional_fx: bool,
     pub(super) optional_tab: OptionalTab,
 
+    // About / License modal dialog state
+    pub(super) show_about: bool,
+    pub(super) about_show_full_license: bool,
+
     // Persistent config auto-save & startup fallback notices
     config_path: Option<PathBuf>,
     window_size: Option<[f32; 2]>,
@@ -382,6 +386,8 @@ impl AmpApp {
             last_telemetry_flush: now,
             show_optional_fx: launch.ui.show_optional_fx,
             optional_tab: OptionalTab::GateEq,
+            show_about: false,
+            about_show_full_license: false,
             config_path: launch.config_path,
             window_size: launch.ui.sanitized_window_size(),
             last_saved_config: AppConfig::default(),
