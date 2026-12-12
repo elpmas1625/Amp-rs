@@ -1,37 +1,79 @@
-# Amp-rs
+<div align="center">
 
-Low-latency Pure Rust standalone guitar amp simulator for Windows (ASIO / WASAPI), powered by [NeuralAmpModeler-rs](https://crates.io/crates/NeuralAmpModeler-rs).
+# 🎸 Amp-rs
 
-Windows 環境（YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 等の ASIO オーディオインターフェース）向けに、Pure Rust で構築した低遅延・スタンドアロン型のギターアンプシミュレータです。
+**Low-latency Pure Rust standalone guitar amp simulator for Windows (ASIO / WASAPI)**  
+Powered by [NeuralAmpModeler-rs](https://crates.io/crates/NeuralAmpModeler-rs)
+
+[![Latest Release](https://img.shields.io/github/v/release/elpmas1625/Amp-rs?include_prereleases&style=flat-square&logo=github&label=Release)](https://github.com/elpmas1625/Amp-rs/releases)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x86__64-0078D6?style=flat-square&logo=windows&logoColor=white)](#quick-start)
+[![Audio I/O](https://img.shields.io/badge/Audio-ASIO%20%2F%20WASAPI-E89A3C?style=flat-square)](#features)
+[![Rust](https://img.shields.io/badge/Rust-2024%20Edition-DEA584?style=flat-square&logo=rust&logoColor=white)](#building-from-source-windows-x86_64)
+[![License: GPL v3](https://img.shields.io/badge/License-GPL--3.0--only-blue?style=flat-square)](LICENSE)
+
+[📖 クイックスタートガイド（AG03 / AG06 向け）](docs/quickstart.md) ・ [✨ 主な機能](#features) ・ [🚀 使い方](#quick-start) ・ [🛠️ ソースからビルド](#building-from-source-windows-x86_64)
+
+</div>
+
+---
+
+Windows 環境（**YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2** 等の ASIO オーディオインターフェース）向けに、Pure Rust で構築した低遅延・スタンドアロン型のギターアンプシミュレータです。  
+オーディオコールバック内でのヒープ確保・ロックを排除したリアルタイム安全設計により、演奏中でも音切れを抑えて `.nam` アンプモデルや `.wav` キャビネット IR をホットスワップできます。
+
+<div align="center">
+  <img src="docs/images/gui-main.png" alt="Amp-rs Main Studio GUI" width="820" />
+  <br />
+  <sub>Essential Core UI — アンプ・キャビネット・ゲイン／レベルメーター・Audio I/O 設定を 1 画面に集約</sub>
+</div>
+
+> **Note**: `.nam` モデルファイルや `.wav` キャビネット IR ファイルは同梱していません。ご自身のモデル・IR ファイルを用意して読み込んでください。
+
+---
+
+## Quick Start
+
+> [!TIP]
+> **初めて使う方へ**: YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 の物理スイッチ設定（Hi-Z・`DRY CH 1-2G`・ダイレクトモニタリング回避）から音出し確認・トラブルシューティングまでをまとめた **[📖 AG03 / AG06 クイックスタートガイド](docs/quickstart.md)** をご用意しています。
+
+1. **ドライバー＆本機設定**: Yamaha Steinberg USB Driver（48 kHz / 64〜128 samples 目安）を導入し、AG03 / AG06 の Ch2 (GUITAR / Hi-Z ON) と `DRY CH 1-2G` を設定します。
+2. **起動＆デバイス選択**: `amp-rs.exe` をダブルクリックして起動し、右上の **Audio I/O** から `Yamaha Steinberg USB ASIO` と `Ch 2` を確認します（無線ヘッドセット利用時は `WASAPI` 出力を選択）。
+3. **モデル読み込み＆演奏**: **Load .nam...** と **Load IR (.wav)...** から手元のファイルを読み込めばすぐに演奏できます。設定は終了時に `%APPDATA%\Amp-rs\config.json` へ自動保存され、次回起動時に自動復元されます。
+
+---
 
 ## Features
 
-- **Low-Latency Audio I/O**: ASIO 入力（AG03 / AG06 シリーズ Ch2 Hi-Z 抽出、多チャンネル ASIO デバイスも動的チャンネル選択対応）→ ASIO 出力、または無線ヘッドセット（Sony INZONE H9 等）向けの **ASIO 入力 → WASAPI 出力** ハイブリッドモードに対応。
-- **Pre-Amp External Pedals / Effectors (`.nam` / `.namb`)**: アンプ前段に最大 3 スロットのペダル用 NAM モデルを直列接続可能（スロット別 ON/OFF、Level dB、Dry/Wet Mix、順序入替、フォルダ指定によるワンクリック選択ライブラリ対応）。
-- **Neural Amp Modeler (`.nam` / `.namb`)**: `NeuralAmpModeler-rs` によるリアルタイム推論（サンプルレート不一致時の自動リサンプリング対応）。
-- **Cabinet IR Convolution (`.wav`)**: UPOLS 方式による低遅延キャビネット IR 畳み込み。
-- **Built-in Guitar Effects (Zero-Allocation Pure Rust DSP)**:
-  - **Noise Gate（アンプ前段）**: ヒステリシス・ホールド付きのゲートでハイゲイン時のノイズをカット（`OPEN` / `GATED` ステータス表示）。
-  - **3-Band Tone Stack EQ（アンプ後段）**: `f64` Biquad による Bass (120 Hz) / Mid (800 Hz) / Treble (3.2 kHz) の 3 バンド EQ。
-  - **Spatial Effects（キャビネット後段）**: フィードバック LPF 付きディレイ & Freeverb リバーブ。
-- **Chromatic Tuner**: 生ギター入力をロックフリーリングバッファ経由で UI スレッドへ送り、YIN ピッチ検出（放物線補間付き）＋セント針メーターでリアルタイム表示。
-- **Preset Save / Load (`.json`)**: `.nam` / `.wav` パスと全エフェクト・ゲイン設定を JSON ファイルで保存・復元（起動時 `--preset` オプション対応）。
-- **Lock-Free Real-Time Safe Architecture**:
-  - オーディオコールバック内でのヒープ確保・解放・ロックを排除。
-  - 演奏中でも音切れ・ポップノイズを抑えて `.nam` / `.wav` をホットスワップ可能（SPSC コマンド/トラッシュキュー＋64-sample フェードイン）。
-- **Safety Limiter**: NaN/Inf 遮断および 0.95〜1.0 の $C^1$ ソフトリミッターで聴覚・機材を保護。
-- **Native Windows GUI (`eframe` / `egui`)**:
-  - `.nam` / `.wav` ファイル選択ダイアログ＆メタデータ表示
-  - Input Gain / Output Volume スライダー、Amp / IR 個別バイパス
-  - Noise Gate / 3-Band EQ / Delay / Reverb パラメータ操作＆ON/OFF 切替
-  - 折りたたみ式クロマチックチューナー & プリセット Save / Load ボタン
-  - リアルタイム入出力レベルメーター（ピークホールド・CLIP / LIMIT 警告付き）
-  - サンプルレート・バッファサイズ・DSP 処理時間（μs / CPU%）・Xruns のリアルタイム監視
-  - GUI からの ASIO / WASAPI デバイス切替
+| カテゴリ | 内容 |
+| :--- | :--- |
+| **⚡ Low-Latency Audio I/O** | **ASIO 入力 → ASIO 出力**（AG03 / AG06 Ch2 Hi-Z 抽出、多チャンネル ASIO も動的選択対応）および無線ヘッドセット（Sony INZONE H9 等）向けの **ASIO 入力 → WASAPI 出力** ハイブリッドモードに対応 |
+| **🔥 Neural Amp Modeler** | `NeuralAmpModeler-rs` による `.nam` / `.namb` リアルタイム推論（サンプルレート不一致時の自動リサンプリング対応） |
+| **🔊 Cabinet IR Convolution** | UPOLS 方式による低遅延モノラル `.wav` キャビネット IR 畳み込み（個別バイパス対応） |
+| **🎛️ Pre-Amp Pedals (×3)** | アンプ前段に最大 3 スロットのペダル用 `.nam` / `.namb` を直列接続（ON/OFF、Level dB、Dry/Wet Mix、順序入替、フォルダ指定ワンクリックライブラリ） |
+| **🎚️ Built-in DSP Effects** | **Noise Gate**（アンプ前段・ヒステリシス/ホールド付）、**3-Band Tone Stack EQ**（`f64` Biquad: 120 Hz / 800 Hz / 3.2 kHz）、**Delay**（フィードバック LPF 付）＆ **Freeverb Reverb**（キャビネット後段） |
+| **🎵 Chromatic Tuner & Presets** | YIN ピッチ検出＋セント針メーターのクロマチックチューナー、`.json` プリセット保存/読込、終了時オートセーブ＆起動時自動復元 |
+| **🛡️ Lock-Free & Safety** | オーディオコールバック内のヒープ確保・ロックを排除。SPSC ホットスワップ（64-sample フェードイン）＋ NaN/Inf 遮断 & $C^1$ ソフトリミッターで聴覚と機材を保護 |
+| **🖥️ Native Windows Studio UI** | ダークスタジオテーマのネイティブ GUI（リリース版はコンソール非表示）。普段使うコア操作を常時表示し、オプション FX は折りたたみラックに集約 |
 
-## Usage
+<details>
+<summary>📸 Optional FX &amp; Tools ラック展開時のスクリーンショットを見る</summary>
+<br />
+<div align="center">
+  <img src="docs/images/gui-fx-rack.png" alt="Amp-rs Optional FX & Tools Rack" width="820" />
+  <br />
+  <sub>シグナルチェーン LED・ロータリーノブ・Noise Gate / 3-Band EQ / Delay &amp; Reverb / Pedals / Tuner をタブ切替で操作</sub>
+</div>
+</details>
 
-### Launch GUI
+---
+
+## CLI Usage & Options
+
+通常は `amp-rs.exe` のダブルクリックで GUI 起動できますが、コマンドライン引数で初期モデル・プリセット指定やヘッドレス CLI 実行も可能です。
+
+<details>
+<summary>💻 CLI 起動例とオプション一覧を展開する</summary>
+
+### 起動例
 
 ```powershell
 # Default: ASIO input & output (e.g. Yamaha Steinberg USB ASIO)
@@ -44,9 +86,7 @@ Windows 環境（YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 等の ASIO オーディ
 .\amp-rs.exe --preset "path\to\my_tone.json"
 ```
 
-起動後も画面上部の **Audio I/O ▼** / **Tuner** / **Load Preset** / **Save Preset** や **Load .nam...** / **Load IR (.wav)...** ボタンからデバイス・モデル・IR・エフェクトをリアルタイムに切り替えられます。
-
-### Useful CLI Options
+### オプション一覧
 
 | Option | Description |
 | :--- | :--- |
@@ -61,22 +101,24 @@ Windows 環境（YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 等の ASIO オーディ
 | `-i, --ir <PATH>` | 起動時に読み込むキャビネット IR（`.wav`） |
 | `-g, --input-gain <DB>` | 初期 Input Gain (dB) |
 | `-v, --output-volume <DB>` | 初期 Output Volume (dB) |
+| `--bypass-amp` | NAM アンプモデルをバイパスして起動 |
+| `--bypass-ir` | キャビネット IR をバイパスして起動 |
+| `--ir-partition <N>` | UPOLS IR パーティションサイズ（samples） |
+| `--ir-normalize` | 読み込んだ IR をピーク 1.0 へ正規化 |
 | `--cli` | GUI を起動せずヘッドレス CLI モードで実行 |
 
-> **Note**: `.nam` モデルファイルや `.wav` キャビネット IR ファイルは同梱していません。ご自身のモデル・IR ファイルを用意して読み込んでください。
+</details>
 
-### Hardware Setup Example (YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2)
-
-1. [Yamaha Steinberg USB Driver](https://jp.yamaha.com/) をインストールし、コントロールパネルで **48 kHz / 64〜128 samples** に設定。
-2. ギターを **Ch2 (GUITAR)** に接続し、**GUITAR (Hi-Z)** スイッチを ON。
-3. **TO PC**（初代 AG03 / AG06）または **STREAMING OUT**（AG03MK2 / AG06MK2）スイッチを **`DRY CH 1-2G`**（または **`DRY CH 1-2`**）に設定。
-4. AG03 / AG06 本体からモニターする場合は、本体側のダイレクトモニタリング（または内蔵 DSP エフェクト）を OFF にして PC からの処理音のみを聴く構成にします。
+---
 
 ## Building from Source (Windows x86_64)
 
+<details>
+<summary>🛠️ ビルド要件・手順を展開する</summary>
+
 ### Prerequisites
 
-- **Rust**: `1.99+` (`x86_64-pc-windows-msvc`、AVX2/FMA/BMI2 対応 CPU、`x86-64-v3`)
+- **Rust**: `1.99+`（`x86_64-pc-windows-msvc`、AVX2/FMA/BMI2 対応 CPU、`x86-64-v3`）
 - **Visual Studio Build Tools**: 「C++ によるデスクトップ開発」ワークロード
 - **LLVM (Clang)**: `cpal` の ASIO バインディング生成（`bindgen`）に `libclang.dll` が必要
 
@@ -95,6 +137,10 @@ cargo build --release
 ```
 
 生成された実行ファイルは `target\release\amp-rs.exe` に出力されます。
+
+</details>
+
+---
 
 ## License
 
