@@ -65,6 +65,7 @@ pub struct UiConfig {
     pub show_tuner: bool,
     pub show_io_settings: bool,
     pub show_pedal_library: Option<bool>,
+    pub show_optional_fx: bool,
 }
 
 impl Default for UiConfig {
@@ -74,6 +75,7 @@ impl Default for UiConfig {
             show_tuner: false,
             show_io_settings: false,
             show_pedal_library: None,
+            show_optional_fx: false,
         }
     }
 }
@@ -232,6 +234,7 @@ mod tests {
         orig.ui.show_tuner = true;
         orig.ui.show_io_settings = true;
         orig.ui.show_pedal_library = Some(false);
+        orig.ui.show_optional_fx = true;
 
         let json = orig.to_json_pretty().expect("serialize");
         let parsed = AppConfig::from_json_str(&json).expect("deserialize");
@@ -252,6 +255,7 @@ mod tests {
         assert_eq!(parsed.tone.input_gain_db, 3.0);
         assert_eq!(parsed.ir_partition_size, DEFAULT_IR_PARTITION_SIZE);
         assert!(!parsed.ui.show_tuner);
+        assert!(!parsed.ui.show_optional_fx);
     }
 
     #[test]
