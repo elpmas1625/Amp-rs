@@ -6,6 +6,10 @@ use eframe::egui::{
 
 use crate::audio::asio_host::OutputMode;
 use crate::dsp::processor::MAX_PEDAL_SLOTS;
+use crate::license::{
+    APP_DESCRIPTION, APP_LICENSE_ID, APP_NAME, APP_REPOSITORY, APP_VERSION, GPL_V3_TEXT,
+    LICENSE_NOTICE, THIRD_PARTY_NOTICES,
+};
 use crate::ui::app::{AmpApp, OptionalTab};
 use crate::ui::theme::{Palette, accent_button, rack_card, section_title, sub_card};
 use crate::ui::widgets::{
@@ -79,6 +83,8 @@ impl AmpApp {
                         self.render_optional_fx_section(ui);
                     });
             });
+
+        self.render_about_modal(ctx);
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui) {
@@ -128,6 +134,20 @@ impl AmpApp {
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // About / License dialog toggle
+                        let about_btn = if self.show_about {
+                            accent_button("About", Palette::BG_CONTROL_ACTIVE, Color32::WHITE)
+                        } else {
+                            egui::Button::new(RichText::new("About").size(12.0))
+                        };
+                        if ui
+                            .add(about_btn)
+                            .on_hover_text("About Amp-rs & GNU GPL v3.0 License")
+                            .clicked()
+                        {
+                            self.show_about = !self.show_about;
+                        }
+
                         // Audio I/O toggle
                         let io_label = if self.show_io_settings {
                             "Audio I/O ▲"
@@ -2143,6 +2163,153 @@ impl AmpApp {
                 });
             });
         });
+    }
+
+    fn render_about_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+
+        let mut open = self.show_about;
+        egui::Window::new(format!("About {APP_NAME} & License"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(580.0)
+            .default_height(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{APP_NAME} v{APP_VERSION}"))
+                            .strong()
+                            .size(18.0)
+                            .color(Palette::TEXT_PRIMARY),
+                    );
+                    egui::Frame::new()
+                        .fill(Palette::BG_SUBCARD)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(APP_LICENSE_ID)
+                                    .strong()
+                                    .size(11.5)
+                                    .color(Palette::ACCENT_AMBER),
+                            );
+                        });
+                });
+                ui.label(
+                    RichText::new(APP_DESCRIPTION)
+                        .size(12.0)
+                        .color(Palette::TEXT_SECONDARY),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Source Code:")
+                            .size(12.0)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                    ui.hyperlink(APP_REPOSITORY);
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let overview_btn = if !self.about_show_full_license {
+                        accent_button(
+                            "Overview & Notices",
+                            Palette::BG_CONTROL_ACTIVE,
+                            Color32::WHITE,
+                        )
+                    } else {
+                        egui::Button::new(RichText::new("Overview & Notices").size(12.0))
+                    };
+                    if ui.add(overview_btn).clicked() {
+                        self.about_show_full_license = false;
+                    }
+
+                    let full_btn = if self.about_show_full_license {
+                        accent_button(
+                            "GNU GPL v3.0 Full Text",
+                            Palette::BG_CONTROL_ACTIVE,
+                            Color32::WHITE,
+                        )
+                    } else {
+                        egui::Button::new(RichText::new("GNU GPL v3.0 Full Text").size(12.0))
+                    };
+                    if ui.add(full_btn).clicked() {
+                        self.about_show_full_license = true;
+                    }
+                });
+                ui.separator();
+
+                if !self.about_show_full_license {
+                    egui::ScrollArea::vertical()
+                        .id_salt("about_overview_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(310.0)
+                        .show(ui, |ui| {
+                            sub_card(ui, Palette::BORDER, 1.0, |ui| {
+                                ui.label(section_title("LICENSE & WARRANTY"));
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(LICENSE_NOTICE)
+                                        .size(12.0)
+                                        .color(Palette::TEXT_PRIMARY),
+                                );
+                            });
+
+                            ui.add_space(8.0);
+
+                            sub_card(ui, Palette::BORDER, 1.0, |ui| {
+                                ui.label(section_title("THIRD-PARTY NOTICES & TRADEMARKS"));
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(THIRD_PARTY_NOTICES)
+                                        .size(11.5)
+                                        .color(Palette::TEXT_SECONDARY),
+                                );
+                            });
+
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "Tip: Run `amp-rs.exe --license` from a terminal to print the full license text.",
+                                )
+                                .size(11.0)
+                                .color(Palette::TEXT_MUTED),
+                            );
+                        });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("about_gpl_full_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(310.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(GPL_V3_TEXT)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(Palette::TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        self.show_about = false;
+                    }
+                });
+            });
+
+        if !open {
+            self.show_about = false;
+        }
     }
 }
 

@@ -71,7 +71,8 @@ AG03 / AG06 本体のヘッドホン端子からモニターする場合、本�
 
 ## Step 3. Amp-rs の起動とオーディオ I/O 設定
 
-1. `amp-rs.exe` をダブルクリックして起動します（Windows リリース版では余計なコンソールウィンドウは表示されません）。
+1. [GitHub Releases](https://github.com/elpmas1625/Amp-rs/releases) からダウンロードした単体実行ファイル（`amp-rs-vX.Y.Z-windows-x86_64.exe`、解凍不要）をダブルクリックして起動します（Windows リリース版では余計なコンソールウィンドウは表示されません）。
+   - ※ 初回起動時に Windows SmartScreen（「Windows によって PC が保護されました」）が表示された場合は、**「詳細情報」→「実行」** を選択してください。
 2. 右上の **`Audio I/O ▼`** をクリックして、オーディオ設定パネルを開きます。
 
 ![Amp-rs メイン画面と Audio I/O 設定](./images/gui-main.png)

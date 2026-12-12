@@ -3,6 +3,7 @@
 mod audio;
 mod config;
 mod dsp;
+mod license;
 mod preset;
 mod state;
 mod ui;
@@ -98,6 +99,8 @@ mod win_console {
 
 struct CliArgs {
     show_help: bool,
+    show_version: bool,
+    show_license: bool,
     cli_mode: bool,
     list_devices: bool,
     device_hint: Option<String>,
@@ -140,6 +143,8 @@ fn print_help() {
          \x20     --bypass-ir             Bypass the cabinet IR convolution\n\
          \x20     --ir-partition <N>      UPOLS IR partition size in samples (default: {DEFAULT_IR_PARTITION_SIZE})\n\
          \x20     --ir-normalize          Peak-normalize loaded IR to 1.0 (default: off)\n\
+         \x20     --license               Print license (GPL-3.0-only) and third-party notices and exit\n\
+         \x20 -V, --version               Print version information and exit\n\
          \x20 -h, --help                  Print this help message"
     );
 }
@@ -154,6 +159,8 @@ where
     S: Into<String>,
 {
     let mut show_help = false;
+    let mut show_version = false;
+    let mut show_license = false;
     let mut cli_mode = false;
     let mut list_devices = false;
     let mut device_hint = None;
@@ -270,6 +277,14 @@ where
                     .ok_or_else(|| anyhow!("--preset requires a path to a .json preset file"))?;
                 preset_path = Some(PathBuf::from(value));
             }
+            "--version" | "-V" => {
+                show_version = true;
+                break;
+            }
+            "--license" => {
+                show_license = true;
+                break;
+            }
             "--help" | "-h" => {
                 show_help = true;
                 break;
@@ -282,6 +297,8 @@ where
 
     Ok(CliArgs {
         show_help,
+        show_version,
+        show_license,
         cli_mode,
         list_devices,
         device_hint,
@@ -618,6 +635,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.show_version {
+        win_console::attach_parent_console_if_needed();
+        println!("{}", license::format_cli_version());
+        return Ok(());
+    }
+
+    if cli.show_license {
+        win_console::attach_parent_console_if_needed();
+        println!("{}", license::format_cli_license());
+        return Ok(());
+    }
+
     if cli.list_devices {
         win_console::attach_parent_console_if_needed();
         init_tracing();
@@ -669,6 +698,20 @@ mod tests {
 
         let cli_short = parse_args_from(["-h"]).unwrap();
         assert!(cli_short.show_help);
+    }
+
+    #[test]
+    fn parse_version_and_license_flags() {
+        let ver = parse_args_from(["--version"]).unwrap();
+        assert!(ver.show_version);
+        assert!(!ver.show_license);
+
+        let ver_short = parse_args_from(["-V"]).unwrap();
+        assert!(ver_short.show_version);
+
+        let lic = parse_args_from(["--license"]).unwrap();
+        assert!(lic.show_license);
+        assert!(!lic.show_version);
     }
 
     #[test]

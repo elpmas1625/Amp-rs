@@ -1,4 +1,5 @@
 /target
+/dist
 assets/
 docs/implementation_plan.md
 docs/requirements.md
