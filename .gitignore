@@ -1,5 +1,6 @@
 /target
 assets/
-docs/
+docs/implementation_plan.md
+docs/requirements.md
 *.nam
 *.wav

@@ -1,0 +1,141 @@
+# クイックスタートガイド（YAMAHA AG03 / AG06 シリーズ向け）
+
+[← README に戻る](../README.md)
+
+このガイドでは、**YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2** を使って、**Amp-rs** でギターの音を鳴らすまでの手順をステップバイステップで解説します。
+
+> **はじめに（ご用意いただくもの）**
+> - Windows PC（x86_64）と Amp-rs（`amp-rs.exe`）
+> - YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2 本体と USB ケーブル
+> - エレキギター ＋ シールドケーブル
+> - ヘッドホンまたはモニタースピーカー（または Windows 接続の無線ヘッドセット）
+> - **ご自身の `.nam` / `.namb` アンプモデルファイル** および **`.wav` キャビネット IR ファイル**
+>   （※ 本リポジトリおよび配布パッケージには `.nam` / `.wav` ファイルは同梱していません。ユーザーご自身で用意したファイルを読み込んで使用します。）
+
+---
+
+## 全体の信号フロー
+
+```mermaid
+flowchart LR
+    Guitar["🎸 ギター"] -->|"Ch2 (GUITAR / Hi-Z ON)"| AG["🎛️ AG03 / AG06\nDRY CH 1-2G"]
+    AG -->|"ASIO 入力 (Ch2)"| AmpRS["⚡ Amp-rs\nPedals → Gate → NAM → EQ → Cab IR → Delay/Reverb"]
+    AmpRS -->|"ASIO 出力 (推奨・最小遅延)"| AGOut["🎧 AG03 / AG06\nヘッドホン / モニター"]
+    AmpRS -.->|"WASAPI 出力 (ハイブリッド)"| Wireless["🎧 無線ヘッドセット等\n(Windows オーディオ)"]
+```
+
+---
+
+## Step 1. Yamaha Steinberg USB Driver の導入と設定
+
+Amp-rs は低遅延オーディオ入出力に **ASIO** を使用します。まず公式ドライバーをインストールしてください。
+
+1. [ヤマハ公式サイト（サポート・ダウンロード）](https://jp.yamaha.com/support/updates/) から、お使いの機種（AG03 / AG03MK2 / AG06 / AG06MK2）に対応する **Yamaha Steinberg USB Driver** をダウンロードしてインストールします。
+2. AG03 / AG06 本体を PC に USB 接続し、Windows のスタートメニューまたはコントロールパネルから **Yamaha Steinberg USB Driver** の設定画面を開きます。
+3. 以下の目安で設定します。
+
+| 項目 | 推奨設定 | 備考 |
+| :--- | :--- | :--- |
+| **Sample Rate** | **48 kHz** | 多くの `.nam` モデル・IR と相性がよく推奨（不一致時は Amp-rs が自動リサンプリング） |
+| **Buffer Size** | **64 〜 128 samples** | 64 samples で最小遅延（約 1.3 ms 片道）。音切れ（Xruns）が出る場合は 128 または 256 に引き上げ |
+
+---
+
+## Step 2. AG03 / AG06 本機側の物理スイッチ設定
+
+本機側で **「ギターの加工前ドライ音（生音）だけを PC へ送り、本体の内蔵エフェクトは通さない」** 設定にします。
+
+### 機種別スイッチ対応表
+
+| 設定項目 | AG03 / AG06（初代） | AG03MK2 / AG06MK2 | 設定値・ポイント |
+| :--- | :--- | :--- | :--- |
+| **ギター接続端子** | `Ch2 (GUITAR)` | `Ch2 (GUITAR)` | 標準フォーン（TS）ケーブルで接続 |
+| **Hi-Z スイッチ** | `GUITAR` スイッチ | `GUITAR (Hi-Z)` スイッチ | **ON**（押し込む）にしてエレキギター用ハイインピーダンス入力へ切替 |
+| **PC への出力切替** | `TO PC` スイッチ | `STREAMING OUT` スイッチ | **`DRY CH 1-2G`** に設定（※ `LOOPBACK` や `INPUT MIX` は不可） |
+| **内蔵 DSP / AMP SIM** | `AMP SIM` / `EFFECT` | `AMP SIM` / `REVERB` | **OFF**（Amp-rs 側で処理するため） |
+| **Ch2 入力ゲイン** | `GAIN` ノブ（Ch2） | `GAIN` ノブ（Ch2） | 強くピッキングしても `PEAK` LED が赤く点灯しないギリギリに調整 |
+
+> **なぜ `DRY CH 1-2G` にするのか？**
+> - `INPUT MIX` や `LOOPBACK` にすると、PC からの再生音や本体の内蔵エフェクト音まで再び Amp-rs に入力されてしまい、**ハウリングや二重音の原因**になります。
+> - `DRY CH 1-2G` にすることで、Ch2 に繋いだギターの純粋なドライ信号だけを Amp-rs へ送ることができます。
+
+### ダイレクトモニタリング（生音被り）の回避
+
+AG03 / AG06 本体のヘッドホン端子からモニターする場合、本機の Ch2 ダイレクトモニター音が出ていると **「ギターの生音 ＋ Amp-rs の歪み音」が二重に聞こえます**。以下のいずれかで対処してください。
+
+- **AG03 / AG06（初代）**: Ch2 のレベルノブ（またはフェーダー）を最小（`0`）にしても、`DRY CH 1-2G` はフェーダー前（プリフェーダー）の信号を PC へ送るため、Amp-rs へは正常に入力されます。PC からの戻り音は `USB`（PC 音量）ノブとヘッドホン音量で調整します。
+- **AG03MK2 / AG06MK2**: `AG Controller` アプリ（または本体の Ch2 `MUTE` / レベル調整）で Ch2 の本体モニター出力をミュートまたは最小にし、PC からの戻り音（USB 出力）だけを聴く構成にします。
+- **無線ヘッドセット等を使う場合（WASAPI ハイブリッド出力）**: AG 側のヘッドホンを使わないため、生音被りは発生しません。
+
+---
+
+## Step 3. Amp-rs の起動とオーディオ I/O 設定
+
+1. `amp-rs.exe` をダブルクリックして起動します（Windows リリース版では余計なコンソールウィンドウは表示されません）。
+2. 右上の **`Audio I/O ▼`** をクリックして、オーディオ設定パネルを開きます。
+
+![Amp-rs メイン画面と Audio I/O 設定](./images/gui-main.png)
+
+3. 各項目を確認・選択します。
+   - **ASIO Input Device**: `Yamaha Steinberg USB ASIO` を選択
+   - **Input Channel**: **`Ch 2 (Guitar Hi-Z · AG03/AG06)`** を選択
+   - **Output Mode**:
+     - AG03 / AG06 のヘッドホン・モニタースピーカーで聴く場合（推奨・最小遅延）: **`ASIO (AG03 / AG06 - Lowest Latency)`**
+     - 無線ヘッドセット（Sony INZONE H9 等）や Windows 出力機器で聴く場合: **`WASAPI (Wireless / Windows Out)`** を選び、出力デバイスを指定
+4. **`Apply & Reconnect`** をクリックし、上部ステータスが緑色の **`RUNNING`** になったことを確認します。
+
+---
+
+## Step 4. モデル・IR の読み込みと音出し確認
+
+1. **アンプモデルの読み込み（`NAM AMP MODEL` カード）**
+   - **`Load .nam...`** をクリックし、ご自身の `.nam` または `.namb` ファイルを選択します。
+   - カード右上の **`ACTIVE`** バッジが点灯していることを確認します。
+2. **キャビネット IR の読み込み（`CABINET IR` カード）**
+   - **`Load IR (.wav)...`** をクリックし、ご自身のモノラル `.wav` キャビネット IR ファイルを選択します。
+   - ※ キャビネット込みでキャプチャされたフルリグ（Full Rig）系 `.nam` モデルを使う場合は、IR カード右上の **`ACTIVE`** をクリックして **`BYPASS`** にしてください。
+3. **入力・出力レベルの確認（`GAIN STAGING & LEVEL METERS`）**
+   - ギターを弾いて **`Input (Ch2)`** と **`Output (Post)`** のレベルメーターが振れることを確認します。
+   - **`CLIP`** や **`LIMIT`** インジケーターが点灯する場合は、`INPUT GAIN` / `OUTPUT VOL` ノブ（ダブルクリックで `0.0 dB` にリセット）または AG03 / AG06 側の Ch2 `GAIN` を下げてください。
+
+### オプションエフェクト・チューナー・プリセットの活用
+
+画面下部の **`OPTIONAL FX & TOOLS`** をクリックすると、内蔵エフェクトとユーティリティが展開されます。
+
+![Amp-rs Optional FX & Tools 展開画面](./images/gui-fx-rack.png)
+
+- **Pedals**: アンプ前段に最大 3 スロットのペダル用 `.nam` / `.namb` を直列接続（`Folder...` でフォルダ登録するとワンクリックで切替可能）
+- **Gate & EQ**: ハイゲイン時のノイズを抑える **Noise Gate** と、**3-Band Tone Stack EQ**（Bass / Mid / Treble）
+- **Delay & Reverb**: キャビネット後段の **Delay** & **Reverb (Freeverb)**
+- **Tuner**: セント針メーター付きの **Chromatic Tuner (A4 = 440 Hz)**
+- **自動保存 & プリセット**:
+  - 現在のデバイス設定・音色・画面レイアウトは終了時に `%APPDATA%\Amp-rs\config.json` へ**自動保存**され、次回起動時に自動復元されます。
+  - 音色を複数使い分けたい場合は、画面右上の **`Save Preset`** / **`Load Preset`** で `.json` プリセットとして保存・読み込みできます。
+
+---
+
+## トラブルシューティング
+
+### 音が出ない / `No ASIO audio device found` と表示される
+- **ドライバー未導入**: Step 1 の `Yamaha Steinberg USB Driver` がインストールされているか確認してください。
+- **排他ロック**: DAW や他の ASIO アプリが同時に AG03 / AG06 を掴んでいないか確認し、閉じてから **`Refresh Devices`** → **`Apply & Reconnect`** を試してください。
+- **入力チャンネル違い**: `Audio I/O` パネルで **`Ch 2 (Guitar Hi-Z · AG03/AG06)`** が選ばれているか確認してください。
+- **入力メーターが全く振れない**: 本機の `TO PC` / `STREAMING OUT` が `DRY CH 1-2G` になっているか、ギター本体のボリュームやシールド接続を確認してください。
+
+### 生音（クリーン音）とアンプ音が二重に聞こえる
+- 本機のダイレクトモニタリングが有効になっています。Step 2 の「ダイレクトモニタリング（生音被り）の回避」を参照し、Ch2 の本体モニター出力を絞るかミュートしてください。
+- 本機の `TO PC` / `STREAMING OUT` が `INPUT MIX` や `LOOPBACK` になっていないかも確認してください。
+
+### 「プチプチ」と音切れする・ノイズが混じる（Xruns が増える）
+- 上部ステータスバーの **Xruns** カウントが増えている場合、オーディオバッファが小さすぎる可能性があります。
+- **Yamaha Steinberg USB Driver** のコントロールパネルで Buffer Size を一段階大きく（例: `64` → `128` または `256` samples）変更してから **`Apply & Reconnect`** を押してください。
+- ノート PC の場合は電源プランを「高パフォーマンス」にするか AC アダプターを接続してください。
+
+### 音が極端にチリチリする／こもる
+- **チリチリする（高域が耳に痛い）**: アンプ単体（Head / Amp-only）の `.nam` モデルに対して、キャビネット IR（`.wav`）が読み込まれていないか `BYPASS` になっている可能性があります。`CABINET IR` カードで IR を読み込み `ACTIVE` にしてください。
+- **こもる（低域がボワつく）**: キャビネット込み（Full Rig）の `.nam` モデルに対して、さらにキャビネット IR を二重適用している可能性があります。`CABINET IR` を `BYPASS` にして変化を確認してください。
+
+### 無線ヘッドセット（WASAPI 出力モード）で音が出ない・遅延が気になる
+- `Audio I/O` パネルで Output Mode を **`WASAPI (Wireless / Windows Out)`** に切り替え、ドロップダウンから対象デバイスを選択して **`Apply & Reconnect`** をクリックしてください。
+- Windows の「サウンド設定」で対象デバイスの既定の形式が **48000 Hz** になっているとリサンプリング負荷が減り安定します。
+- ※ Bluetooth 接続はコーデック由来の遅延が大きいため、無線利用時は 2.4 GHz 低遅延ドングル接続のヘッドセット、最小遅延を求める場合は AG03 / AG06 本体の **ASIO 出力** をおすすめします。
