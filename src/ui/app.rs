@@ -10,6 +10,7 @@ use tracing::{error, info, warn};
 use crate::audio::asio_host::{
     AsioConfig, AsioHost, OutputMode, list_asio_devices, list_wasapi_output_devices,
 };
+use crate::config::{APP_CONFIG_VERSION, AppConfig, AudioIoConfig, UiConfig};
 use crate::dsp::effects::{DelayParams, EqParams, NoiseGateParams, ReverbParams};
 use crate::dsp::processor::{
     CabIrSummary, CabStage, MAX_PEDAL_SLOTS, NamModelSummary, NamStage, PedalSlotParams,
@@ -19,17 +20,16 @@ use crate::dsp::tuner::{GuitarTuner, TunerReading};
 use crate::preset::{PRESET_FORMAT_VERSION, PedalPresetSlot, Preset};
 use crate::state::{DspCommand, SharedState};
 
-/// Initial configuration passed from CLI arguments into the GUI application.
+/// Initial configuration passed from CLI arguments and saved settings into the GUI application.
 #[derive(Debug, Clone)]
 pub struct GuiLaunchConfig {
     pub asio: AsioConfig,
     pub dsp: ProcessorConfig,
-    pub input_gain_db: f32,
-    pub output_volume_db: f32,
-    pub amp_bypass: bool,
-    pub ir_bypass: bool,
-    pub initial_preset: Option<Preset>,
+    pub initial_tone: Preset,
     pub initial_preset_name: Option<String>,
+    pub ui: UiConfig,
+    pub config_path: Option<PathBuf>,
+    pub startup_warnings: Vec<String>,
 }
 
 /// Result sent back from the background asset-loader thread to the UI thread.
@@ -204,6 +204,14 @@ pub struct AmpApp {
     telemetry: TelemetryDisplay,
     last_frame: Instant,
     last_telemetry_flush: Instant,
+
+    // Persistent config auto-save & startup fallback notices
+    config_path: Option<PathBuf>,
+    window_size: Option<[f32; 2]>,
+    last_saved_config: AppConfig,
+    pending_config_save_since: Option<Instant>,
+    last_config_check: Instant,
+    startup_warnings: Vec<String>,
 }
 
 impl AmpApp {
@@ -211,91 +219,57 @@ impl AmpApp {
         configure_visuals_and_fonts(&cc.egui_ctx);
 
         let state = Arc::new(SharedState::new());
+        let mut startup_warnings = launch.startup_warnings;
+        let tone = &launch.initial_tone;
+        let mut dsp_config = launch.dsp;
 
-        let (
-            input_gain_db,
-            output_volume_db,
-            amp_bypass,
-            ir_bypass,
-            pedals,
-            pedal_folder,
-            gate,
-            eq,
-            delay,
-            reverb,
-            mut dsp_config,
-        ) = if let Some(ref preset) = launch.initial_preset {
-            let mut dsp = launch.dsp.clone();
-            if dsp.nam_path.is_none() {
-                dsp.nam_path = preset.nam_path.clone();
-            }
-            if dsp.ir_path.is_none() {
-                dsp.ir_path = preset.ir_path.clone();
-            }
-            let mut pedal_params = [PedalSlotParams::default(); MAX_PEDAL_SLOTS];
-            for (idx, slot) in preset.pedals.iter().take(MAX_PEDAL_SLOTS).enumerate() {
-                pedal_params[idx] = PedalSlotParams {
-                    enabled: slot.enabled,
-                    level_db: slot.level_db,
-                    mix: slot.mix,
-                };
-                if dsp.pedal_paths[idx].is_none() {
-                    dsp.pedal_paths[idx] = slot.path.clone();
-                }
-            }
-            (
-                preset.input_gain_db,
-                preset.output_volume_db,
-                preset.amp_bypass,
-                preset.ir_bypass,
-                pedal_params,
-                preset.pedal_folder.clone(),
-                NoiseGateParams {
-                    enabled: preset.gate_enabled,
-                    threshold_db: preset.gate_threshold_db,
-                },
-                EqParams {
-                    enabled: preset.eq_enabled,
-                    bass_db: preset.eq_bass_db,
-                    mid_db: preset.eq_mid_db,
-                    treble_db: preset.eq_treble_db,
-                },
-                DelayParams {
-                    enabled: preset.delay_enabled,
-                    time_ms: preset.delay_time_ms,
-                    feedback: preset.delay_feedback,
-                    mix: preset.delay_mix,
-                },
-                ReverbParams {
-                    enabled: preset.reverb_enabled,
-                    room_size: preset.reverb_room_size,
-                    damping: preset.reverb_damping,
-                    mix: preset.reverb_mix,
-                },
-                dsp,
-            )
-        } else {
-            (
-                launch.input_gain_db,
-                launch.output_volume_db,
-                launch.amp_bypass,
-                launch.ir_bypass,
-                [PedalSlotParams::default(); MAX_PEDAL_SLOTS],
-                None,
-                NoiseGateParams::default(),
-                EqParams::default(),
-                DelayParams::default(),
-                ReverbParams::default(),
-                launch.dsp,
-            )
+        let mut pedals = [PedalSlotParams::default(); MAX_PEDAL_SLOTS];
+        for (idx, slot) in tone.pedals.iter().take(MAX_PEDAL_SLOTS).enumerate() {
+            pedals[idx] = PedalSlotParams {
+                enabled: slot.enabled,
+                level_db: slot.level_db,
+                mix: slot.mix,
+            };
+        }
+
+        let input_gain_db = tone.input_gain_db;
+        let output_volume_db = tone.output_volume_db;
+        let amp_bypass = tone.amp_bypass;
+        let ir_bypass = tone.ir_bypass;
+        let gate = NoiseGateParams {
+            enabled: tone.gate_enabled,
+            threshold_db: tone.gate_threshold_db,
+        };
+        let eq = EqParams {
+            enabled: tone.eq_enabled,
+            bass_db: tone.eq_bass_db,
+            mid_db: tone.eq_mid_db,
+            treble_db: tone.eq_treble_db,
+        };
+        let delay = DelayParams {
+            enabled: tone.delay_enabled,
+            time_ms: tone.delay_time_ms,
+            feedback: tone.delay_feedback,
+            mix: tone.delay_mix,
+        };
+        let reverb = ReverbParams {
+            enabled: tone.reverb_enabled,
+            room_size: tone.reverb_room_size,
+            damping: tone.reverb_damping,
+            mix: tone.reverb_mix,
         };
 
-        // Ensure paths that no longer exist on disk don't prevent startup.
+        // Ensure paths that no longer exist on disk don't prevent startup, and notify the user.
         for (idx, maybe_path) in dsp_config.pedal_paths.iter_mut().enumerate() {
             if let Some(p) = maybe_path.as_ref()
                 && !p.exists()
             {
                 warn!(slot = idx + 1, path = %p.display(), "Initial pedal path does not exist; skipping");
+                startup_warnings.push(format!(
+                    "Pedal {} file not found ('{}') — skipped.",
+                    idx + 1,
+                    p.display()
+                ));
                 *maybe_path = None;
             }
         }
@@ -303,23 +277,43 @@ impl AmpApp {
             && !p.exists()
         {
             warn!(path = %p.display(), "Initial NAM path does not exist; skipping");
+            startup_warnings.push(format!(
+                "NAM amp file not found ('{}') — skipped.",
+                p.display()
+            ));
             dsp_config.nam_path = None;
         }
         if let Some(ref p) = dsp_config.ir_path
             && !p.exists()
         {
             warn!(path = %p.display(), "Initial IR path does not exist; skipping");
+            startup_warnings.push(format!(
+                "Cabinet IR file not found ('{}') — skipped.",
+                p.display()
+            ));
             dsp_config.ir_path = None;
         }
 
-        let resolved_pedal_folder = pedal_folder
-            .filter(|p| p.is_dir())
-            .or_else(Self::default_pedal_dir);
+        let resolved_pedal_folder = match tone.pedal_folder.clone() {
+            Some(p) if p.is_dir() => Some(p),
+            Some(p) => {
+                warn!(path = %p.display(), "Saved pedal folder does not exist; falling back to default");
+                startup_warnings.push(format!(
+                    "Saved pedal folder not found ('{}') — using default.",
+                    p.display()
+                ));
+                Self::default_pedal_dir()
+            }
+            None => Self::default_pedal_dir(),
+        };
         let pedal_library = resolved_pedal_folder
             .as_deref()
             .map(scan_pedal_folder)
             .unwrap_or_default();
-        let show_pedal_library = !pedal_library.is_empty();
+        let show_pedal_library = launch
+            .ui
+            .show_pedal_library
+            .unwrap_or(!pedal_library.is_empty());
 
         let asio_devices = list_asio_devices().unwrap_or_default();
         let wasapi_devices = list_wasapi_output_devices().unwrap_or_default();
@@ -334,7 +328,7 @@ impl AmpApp {
             asio_devices,
             wasapi_devices,
             audio_error: None,
-            show_io_settings: false,
+            show_io_settings: launch.ui.show_io_settings,
             input_gain_db,
             output_volume_db,
             amp_bypass,
@@ -343,7 +337,7 @@ impl AmpApp {
             eq,
             delay,
             reverb,
-            show_tuner: false,
+            show_tuner: launch.ui.show_tuner,
             tuner: GuitarTuner::new(),
             tuner_scratch: vec![0.0_f32; 2048],
             tuner_reading: None,
@@ -371,11 +365,130 @@ impl AmpApp {
             telemetry: TelemetryDisplay::default(),
             last_frame: now,
             last_telemetry_flush: now,
+            config_path: launch.config_path,
+            window_size: launch.ui.sanitized_window_size(),
+            last_saved_config: AppConfig::default(),
+            pending_config_save_since: None,
+            last_config_check: now,
+            startup_warnings,
         };
 
         app.sync_all_params_to_state();
         app.start_audio_engine();
+        app.check_device_fallback_notices();
+        app.last_saved_config = app.build_current_app_config();
         app
+    }
+
+    fn check_device_fallback_notices(&mut self) {
+        if let Some(ref host) = self.host {
+            if let Some(ref hint) = self.asio_config.device_hint
+                && !host
+                    .info
+                    .input_device_name
+                    .to_lowercase()
+                    .contains(&hint.to_lowercase())
+            {
+                self.startup_warnings.push(format!(
+                    "Saved ASIO device '{hint}' was not found; fell back to '{}'.",
+                    host.info.input_device_name
+                ));
+                self.show_io_settings = true;
+            }
+            if self.asio_config.output_mode == OutputMode::Wasapi
+                && let Some(ref hint) = self.asio_config.output_device_hint
+                && !host
+                    .info
+                    .output_device_name
+                    .to_lowercase()
+                    .contains(&hint.to_lowercase())
+            {
+                self.startup_warnings.push(format!(
+                    "Saved WASAPI output device '{hint}' was not found; fell back to '{}'.",
+                    host.info.output_device_name
+                ));
+                self.show_io_settings = true;
+            }
+        }
+    }
+
+    fn build_current_app_config(&self) -> AppConfig {
+        AppConfig {
+            version: APP_CONFIG_VERSION,
+            audio: AudioIoConfig::from(&self.asio_config),
+            tone: self.build_current_preset(),
+            active_preset_name: self.active_preset_name.clone(),
+            ir_partition_size: self.dsp_config.ir_partition_size,
+            ir_normalize: self.dsp_config.ir_normalize,
+            ui: UiConfig {
+                window_size: self.window_size,
+                show_tuner: self.show_tuner,
+                show_io_settings: self.show_io_settings,
+                show_pedal_library: Some(self.show_pedal_library),
+            },
+        }
+    }
+
+    fn save_app_config_now(&mut self) {
+        let Some(ref path) = self.config_path else {
+            return;
+        };
+        let current = self.build_current_app_config();
+        match current.save_to_file(path) {
+            Ok(()) => {
+                self.last_saved_config = current;
+                self.pending_config_save_since = None;
+                info!(path = %path.display(), "Saved app config");
+            }
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "Failed to auto-save app config");
+            }
+        }
+    }
+
+    fn maybe_autosave_config(&mut self) {
+        if self.config_path.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_config_check) < Duration::from_millis(250) {
+            return;
+        }
+        self.last_config_check = now;
+
+        let current = self.build_current_app_config();
+        if current != self.last_saved_config {
+            match self.pending_config_save_since {
+                None => {
+                    self.pending_config_save_since = Some(now);
+                }
+                Some(since) if now.duration_since(since) >= Duration::from_secs(1) => {
+                    self.save_app_config_now();
+                }
+                Some(_) => {}
+            }
+        } else {
+            self.pending_config_save_since = None;
+        }
+    }
+
+    fn reset_to_defaults(&mut self) {
+        let defaults = AppConfig::default();
+        self.asio_config = AsioConfig::from(&defaults.audio);
+        self.dsp_config.ir_partition_size = defaults.ir_partition_size;
+        self.dsp_config.ir_normalize = defaults.ir_normalize;
+        self.apply_preset(defaults.tone, None);
+        self.pedal_folder = Self::default_pedal_dir();
+        self.rescan_pedal_folder();
+        self.show_pedal_library = !self.pedal_library.is_empty();
+        self.show_tuner = false;
+        self.state.set_tuner_enabled(false);
+        self.tuner.clear();
+        self.tuner_reading = None;
+        self.startup_warnings.clear();
+        self.preset_status = Some("Settings reset to defaults".to_string());
+        self.save_app_config_now();
+        self.start_audio_engine();
     }
 
     fn sync_all_params_to_state(&self) {
@@ -1137,6 +1250,37 @@ impl AmpApp {
                     .color(Color32::from_rgb(120, 200, 150)),
             );
         }
+
+        if !self.startup_warnings.is_empty() {
+            ui.add_space(4.0);
+            let mut dismiss = false;
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(56, 42, 22))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(185, 130, 45)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            for warning in &self.startup_warnings {
+                                ui.label(
+                                    RichText::new(format!("⚠ {warning}"))
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(245, 210, 120)),
+                                );
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+            if dismiss {
+                self.startup_warnings.clear();
+            }
+        }
     }
 
     fn render_tuner_panel(&mut self, ui: &mut egui::Ui) {
@@ -1386,6 +1530,15 @@ impl AmpApp {
                         }
                         if ui.button("Refresh Devices").clicked() {
                             self.refresh_device_lists();
+                        }
+                        if ui
+                            .button("Reset Defaults")
+                            .on_hover_text(
+                                "Reset audio I/O, tone, and effect settings to factory defaults",
+                            )
+                            .clicked()
+                        {
+                            self.reset_to_defaults();
                         }
                     });
                 });
@@ -2334,6 +2487,15 @@ impl eframe::App for AmpApp {
         self.update_meters_and_telemetry();
         self.update_tuner();
 
+        // 3b. Track window size and perform debounced auto-save when settings change.
+        if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+            let size = [rect.width().round(), rect.height().round()];
+            if size[0] >= 100.0 && size[1] >= 100.0 {
+                self.window_size = Some(size);
+            }
+        }
+        self.maybe_autosave_config();
+
         // 4. Request smooth 60 FPS repaints while audio or loading is active.
         if self.host.is_some()
             || self.loading_nam
@@ -2341,6 +2503,8 @@ impl eframe::App for AmpApp {
             || self.loading_pedals.iter().any(|&l| l)
         {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.pending_config_save_since.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         egui::CentralPanel::default()
@@ -2374,6 +2538,7 @@ impl eframe::App for AmpApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_app_config_now();
         self.state.running.store(false, Ordering::Relaxed);
         self.stop_audio_engine();
     }
