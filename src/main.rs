@@ -7,6 +7,7 @@ mod license;
 mod preset;
 mod state;
 mod ui;
+mod youtube;
 
 use std::io::{self, BufRead};
 use std::path::PathBuf;
@@ -248,9 +249,9 @@ where
                 input_gain_db = Some(parsed);
             }
             "--output-volume" | "-v" => {
-                let value = args.next().ok_or_else(|| {
-                    anyhow!("--output-volume requires a dB value (e.g. -3.0)")
-                })?;
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--output-volume requires a dB value (e.g. -3.0)"))?;
                 let parsed: f32 = value.parse().map_err(|_| {
                     anyhow!("Invalid --output-volume value '{value}'; expected a number in dB")
                 })?;
@@ -555,6 +556,7 @@ fn resolve_gui_launch_config(
         initial_tone: tone,
         initial_preset_name,
         ui: base.ui,
+        youtube: base.youtube,
         config_path,
         startup_warnings,
     }

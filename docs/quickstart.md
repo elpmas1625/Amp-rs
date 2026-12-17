@@ -113,6 +113,17 @@ AG03 / AG06 本体のヘッドホン端子からモニターする場合、本�
   - 現在のデバイス設定・音色・画面レイアウトは終了時に `%APPDATA%\Amp-rs\config.json` へ**自動保存**され、次回起動時に自動復元されます。
   - 音色を複数使い分けたい場合は、画面右上の **`Save Preset`** / **`Load Preset`** で `.json` プリセットとして保存・読み込みできます。
 
+### YouTube 練習セッション機能（公式 IFrame Player 準拠）
+
+画面右上の **`YouTube ▼`** ボタンから **YouTube Practice Session** パネルを開くと、別ウィンドウの公式 YouTube プレイヤー（Microsoft Edge WebView2）でバッキングトラックや原曲動画を再生しながらセッションできます。
+
+- **動画の読み込み**: 標準 URL（`youtube.com/watch?v=...`）、短縮 URL（`youtu.be/...`）、Shorts / 動画 ID を入力して **`Load & Play`** を押すと、公式 YouTube プレイヤーが可視ウィンドウで開きます。
+- **練習支援機能**: 再生速度の変更（`0.5x`〜`1.5x`）、**A-B 区間リピート**（`Set A` / `Set B` / `Loop: ON`）、よく使う動画の履歴・ブックマーク保存に対応しています（保存されるのは URL・タイトル等のメタデータのみで、動画・音声データは保存しません）。
+- **YouTube の音声とギター演奏の同時出力（オーディオ共存ガイド）**:
+  - YouTube プレイヤーの音声は Windows 標準オーディオ（WASAPI 共有モード）へそのまま出力され、Amp-rs 側でキャプチャや再処理を行わないため、ギター DSP の低遅延・音切れ防止に影響しません。
+  - **Yamaha Steinberg USB ASIO（AG03 / AG06）**: マルチクライアント対応のため、ASIO 出力のまま YouTube の音声と自然にミックスして聴けます（AG 本体の `TO PC` / `STREAMING OUT` は必ず **`DRY CH 1-2G`** のままにしてください）。
+  - **排他 ASIO のみ対応のインターフェースで YouTube の音が鳴らない場合**: 画面右上の **`Audio I/O`** から Output Mode を **`WASAPI (Wireless / Windows Out)`** に切り替えて **`Apply & Reconnect`** を押すと、OS 側でギター音と YouTube 音がミックスされます。
+
 ---
 
 ## トラブルシューティング

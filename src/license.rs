@@ -32,6 +32,7 @@ pub const THIRD_PARTY_NOTICES: &str = "\
 - NeuralAmpModeler-rs: Apache-2.0
 - cpal: Apache-2.0
 - eframe / egui: MIT OR Apache-2.0
+- wry / tao: MIT OR Apache-2.0
 - rfd: MIT
 - ringbuf: MIT OR Apache-2.0
 - serde / serde_json: MIT OR Apache-2.0
