@@ -2419,8 +2419,9 @@ impl AmpApp {
                 let input_w = (ui.available_width() - 175.0).max(160.0);
                 let resp = ui.add_sized(
                     [input_w, 24.0],
-                    egui::TextEdit::singleline(&mut self.youtube_url_input)
-                        .hint_text("YouTube URL or Video ID (youtube.com/watch?v=..., youtu.be/...)"),
+                    egui::TextEdit::singleline(&mut self.youtube_url_input).hint_text(
+                        "YouTube URL or Video ID (youtube.com/watch?v=..., youtu.be/...)",
+                    ),
                 );
                 let enter_pressed =
                     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2439,7 +2440,11 @@ impl AmpApp {
 
                 let has_video = self.youtube_state.video_id.is_some();
                 let is_bookmarked = self.youtube_is_current_bookmarked();
-                let star_label = if is_bookmarked { "★ Saved" } else { "☆ Save" };
+                let star_label = if is_bookmarked {
+                    "★ Saved"
+                } else {
+                    "☆ Save"
+                };
                 if ui
                     .add_enabled(has_video, egui::Button::new(star_label))
                     .on_hover_text("Bookmark this video URL locally (no media data is stored)")
@@ -2483,16 +2488,13 @@ impl AmpApp {
                     (_, Some(id)) => format!("Video ID: {id}"),
                     _ => "No video loaded — paste a YouTube URL above to begin.".to_string(),
                 };
-                ui.label(
-                    RichText::new(now_playing)
-                        .size(12.0)
-                        .strong()
-                        .color(if self.youtube_state.video_id.is_some() {
-                            Palette::TEXT_PRIMARY
-                        } else {
-                            Palette::TEXT_MUTED
-                        }),
-                );
+                ui.label(RichText::new(now_playing).size(12.0).strong().color(
+                    if self.youtube_state.video_id.is_some() {
+                        Palette::TEXT_PRIMARY
+                    } else {
+                        Palette::TEXT_MUTED
+                    },
+                ));
 
                 ui.add_space(6.0);
 
@@ -2517,8 +2519,7 @@ impl AmpApp {
                         ui.spacing_mut().slider_width = slider_w;
                         let resp = ui.add_enabled(
                             controls_enabled && duration > 0.0,
-                            egui::Slider::new(&mut display_time, 0.0..=max_val)
-                                .show_value(false),
+                            egui::Slider::new(&mut display_time, 0.0..=max_val).show_value(false),
                         );
                         if resp.dragged() {
                             self.youtube_seek_dragging = true;
@@ -2693,7 +2694,10 @@ impl AmpApp {
                     } else {
                         egui::Button::new(RichText::new("Loop: OFF").size(11.5))
                     };
-                    if ui.add_enabled(controls_enabled && ab_valid, loop_btn).clicked() {
+                    if ui
+                        .add_enabled(controls_enabled && ab_valid, loop_btn)
+                        .clicked()
+                    {
                         self.youtube_state.ab_loop.enabled = !self.youtube_state.ab_loop.enabled;
                     }
 
@@ -2835,15 +2839,11 @@ impl AmpApp {
             } else {
                 "Audio Mode: WASAPI output active — Amp-rs guitar audio and YouTube audio mix naturally via Windows audio with zero impact on DSP latency."
             };
-            ui.label(
-                RichText::new(guide_text)
-                    .size(10.5)
-                    .color(if is_asio_out {
-                        Palette::ACCENT_AMBER
-                    } else {
-                        Palette::TEXT_MUTED
-                    }),
-            );
+            ui.label(RichText::new(guide_text).size(10.5).color(if is_asio_out {
+                Palette::ACCENT_AMBER
+            } else {
+                Palette::TEXT_MUTED
+            }));
         });
     }
 }

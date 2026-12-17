@@ -104,9 +104,7 @@ pub fn list_asio_devices() -> Result<Vec<String>> {
     let host = cpal::host_from_id(cpal::HostId::Asio)
         .context("Failed to initialize CPAL ASIO host. Ensure ASIO support is enabled.")?;
 
-    let devices = host
-        .devices()
-        .context("Failed to enumerate ASIO devices")?;
+    let devices = host.devices().context("Failed to enumerate ASIO devices")?;
 
     let mut names = Vec::new();
     for device in devices {
@@ -146,15 +144,17 @@ impl AsioHost {
         let input_device = select_asio_device(&asio_host, config.device_hint.as_deref())?;
         let input_device_name = input_device.to_string();
 
-        let supported_in = input_device
-            .default_input_config()
-            .with_context(|| format!("Failed to get default input config for '{input_device_name}'"))?;
+        let supported_in = input_device.default_input_config().with_context(|| {
+            format!("Failed to get default input config for '{input_device_name}'")
+        })?;
 
         let in_format = supported_in.sample_format();
         let in_config: StreamConfig = supported_in.into();
 
         if in_config.channels == 0 {
-            return Err(anyhow!("ASIO device '{input_device_name}' has 0 input channels"));
+            return Err(anyhow!(
+                "ASIO device '{input_device_name}' has 0 input channels"
+            ));
         }
 
         // Select output device depending on OutputMode.
@@ -177,11 +177,9 @@ impl AsioHost {
         };
 
         let out_device_ref = output_device.as_ref().unwrap_or(&input_device);
-        let supported_out = out_device_ref
-            .default_output_config()
-            .with_context(|| {
-                format!("Failed to get default output config for '{output_device_name}'")
-            })?;
+        let supported_out = out_device_ref.default_output_config().with_context(|| {
+            format!("Failed to get default output config for '{output_device_name}'")
+        })?;
 
         let out_format = supported_out.sample_format();
         let out_config: StreamConfig = supported_out.into();
@@ -336,9 +334,8 @@ fn select_wasapi_output_device(host: &cpal::Host, hint: Option<&str>) -> Result<
         );
     }
 
-    host.default_output_device().ok_or_else(|| {
-        anyhow!("No Windows WASAPI default output device found.")
-    })
+    host.default_output_device()
+        .ok_or_else(|| anyhow!("No Windows WASAPI default output device found."))
 }
 
 fn select_asio_device(host: &cpal::Host, hint: Option<&str>) -> Result<Device> {
@@ -379,21 +376,46 @@ fn build_input_stream(
     state: Arc<SharedState>,
 ) -> Result<Stream> {
     match sample_format {
-        SampleFormat::F32 => {
-            build_typed_input_stream::<f32>(device, config, channel_index, producer, tuner_prod, state)
-        }
-        SampleFormat::I16 => {
-            build_typed_input_stream::<i16>(device, config, channel_index, producer, tuner_prod, state)
-        }
-        SampleFormat::I32 => {
-            build_typed_input_stream::<i32>(device, config, channel_index, producer, tuner_prod, state)
-        }
-        SampleFormat::I24 => {
-            build_typed_input_stream::<I24>(device, config, channel_index, producer, tuner_prod, state)
-        }
-        SampleFormat::U16 => {
-            build_typed_input_stream::<u16>(device, config, channel_index, producer, tuner_prod, state)
-        }
+        SampleFormat::F32 => build_typed_input_stream::<f32>(
+            device,
+            config,
+            channel_index,
+            producer,
+            tuner_prod,
+            state,
+        ),
+        SampleFormat::I16 => build_typed_input_stream::<i16>(
+            device,
+            config,
+            channel_index,
+            producer,
+            tuner_prod,
+            state,
+        ),
+        SampleFormat::I32 => build_typed_input_stream::<i32>(
+            device,
+            config,
+            channel_index,
+            producer,
+            tuner_prod,
+            state,
+        ),
+        SampleFormat::I24 => build_typed_input_stream::<I24>(
+            device,
+            config,
+            channel_index,
+            producer,
+            tuner_prod,
+            state,
+        ),
+        SampleFormat::U16 => build_typed_input_stream::<u16>(
+            device,
+            config,
+            channel_index,
+            producer,
+            tuner_prod,
+            state,
+        ),
         other => Err(anyhow!("Unsupported ASIO input sample format: {other:?}")),
     }
 }
@@ -449,6 +471,7 @@ where
         .context("Failed to build ASIO input stream")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_output_stream(
     device: &Device,
     config: StreamConfig,

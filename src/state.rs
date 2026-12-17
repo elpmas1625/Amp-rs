@@ -318,7 +318,8 @@ impl SharedState {
 
     #[inline]
     pub fn set_gate_gain(&self, gain: f32) {
-        self.gate_gain.store(gain.clamp(0.0, 1.0), Ordering::Relaxed);
+        self.gate_gain
+            .store(gain.clamp(0.0, 1.0), Ordering::Relaxed);
     }
 
     // --- 3-Band EQ ---
@@ -388,7 +389,8 @@ impl SharedState {
 
     #[inline]
     pub fn set_reverb_mix(&self, mix: f32) {
-        self.reverb_mix.store(mix.clamp(0.0, 1.0), Ordering::Relaxed);
+        self.reverb_mix
+            .store(mix.clamp(0.0, 1.0), Ordering::Relaxed);
     }
 
     // --- Tuner ---
@@ -448,11 +450,15 @@ impl SharedState {
     pub fn record_output_callback(&self, out_peak: f32, elapsed_us: u64, block_frames: usize) {
         self.output_callbacks.fetch_add(1, Ordering::Relaxed);
         update_atomic_peak(&self.output_peak, out_peak);
-        self.dsp_time_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
-        self.dsp_time_max_us.fetch_max(elapsed_us, Ordering::Relaxed);
+        self.dsp_time_sum_us
+            .fetch_add(elapsed_us, Ordering::Relaxed);
+        self.dsp_time_max_us
+            .fetch_max(elapsed_us, Ordering::Relaxed);
         self.dsp_time_count.fetch_add(1, Ordering::Relaxed);
-        self.last_block_frames
-            .store(block_frames.min(u32::MAX as usize) as u32, Ordering::Relaxed);
+        self.last_block_frames.store(
+            block_frames.min(u32::MAX as usize) as u32,
+            Ordering::Relaxed,
+        );
     }
 
     #[inline]

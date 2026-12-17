@@ -213,28 +213,34 @@ pub struct CabStage {
 }
 
 /// Loads and prewarms a `.nam` / `.namb` model off the real-time audio thread.
-pub fn build_nam_stage(path: &Path, host_sample_rate: u32) -> Result<(Box<NamStage>, NamModelSummary)> {
+pub fn build_nam_stage(
+    path: &Path,
+    host_sample_rate: u32,
+) -> Result<(Box<NamStage>, NamModelSummary)> {
     let sys = SystemSnapshot::capture();
     let mut pair = load_and_build_model(path, &sys, false, LoadOptions::default())
         .with_context(|| format!("Failed to load NAM model '{}'", path.display()))?;
 
-    let mut model = pair
-        .model_l
-        .take()
-        .ok_or_else(|| anyhow!("Loaded NAM model '{}' has no mono/left model", path.display()))?;
+    let mut model = pair.model_l.take().ok_or_else(|| {
+        anyhow!(
+            "Loaded NAM model '{}' has no mono/left model",
+            path.display()
+        )
+    })?;
 
     // Prewarm neural state so the first audio block is stable with no startup pop.
     model.prewarm(2048);
 
     let model_sr = pair.sample_rate;
-    let (resampler, resampler_latency, dummy_in_r, dummy_out_r) =
-        if model_sr != host_sample_rate && model_sr > 0 {
-            warn!(
-                host_sr = host_sample_rate,
-                model_sr,
-                "NAM model sample rate differs from host sample rate; enabling polyphase resampler"
-            );
-            let buf = StreamingResampleBuffer::new(
+    let (resampler, resampler_latency, dummy_in_r, dummy_out_r) = if model_sr != host_sample_rate
+        && model_sr > 0
+    {
+        warn!(
+            host_sr = host_sample_rate,
+            model_sr,
+            "NAM model sample rate differs from host sample rate; enabling polyphase resampler"
+        );
+        let buf = StreamingResampleBuffer::new(
                 host_sample_rate,
                 model_sr,
                 MAX_PROCESS_BLOCK,
@@ -244,16 +250,16 @@ pub fn build_nam_stage(path: &Path, host_sample_rate: u32) -> Result<(Box<NamSta
                     "Failed to build NAM resampler ({host_sample_rate} Hz -> {model_sr} Hz): {code:?}"
                 )
             })?;
-            let latency = buf.latency_samples();
-            (
-                Some(buf),
-                latency,
-                vec![0.0_f32; MAX_PROCESS_BLOCK],
-                vec![0.0_f32; MAX_PROCESS_BLOCK],
-            )
-        } else {
-            (None, 0, Vec::new(), Vec::new())
-        };
+        let latency = buf.latency_samples();
+        (
+            Some(buf),
+            latency,
+            vec![0.0_f32; MAX_PROCESS_BLOCK],
+            vec![0.0_f32; MAX_PROCESS_BLOCK],
+        )
+    } else {
+        (None, 0, Vec::new(), Vec::new())
+    };
 
     let file_name = path
         .file_name()
@@ -399,8 +405,7 @@ impl Processor {
     pub fn build(config: &ProcessorConfig, host_sample_rate: u32) -> Result<Self> {
         let mut summary = ProcessorSummary::default();
 
-        let mut pedals: [Option<Box<PedalStage>>; MAX_PEDAL_SLOTS] =
-            std::array::from_fn(|_| None);
+        let mut pedals: [Option<Box<PedalStage>>; MAX_PEDAL_SLOTS] = std::array::from_fn(|_| None);
         for (idx, maybe_path) in config.pedal_paths.iter().enumerate() {
             if let Some(path) = maybe_path {
                 let (stage, pedal_summary) = build_pedal_stage(path, host_sample_rate)?;
@@ -656,7 +661,7 @@ mod tests {
         let high = safety_limit(10.0);
         assert!(high <= 1.0 && high > 0.95);
         let low = safety_limit(-10.0);
-        assert!(low >= -1.0 && low < -0.95);
+        assert!((-1.0..-0.95).contains(&low));
     }
 
     #[test]
@@ -861,6 +866,10 @@ mod tests {
         let mut block = vec![0.2_f32; SWAP_FADE_SAMPLES + 4];
         proc.process_block(&mut block, &DspParams::default());
         assert_eq!(block[0], 0.0);
-        assert!((block[SWAP_FADE_SAMPLES] - 0.4).abs() < 1e-5, "got {}", block[SWAP_FADE_SAMPLES]);
+        assert!(
+            (block[SWAP_FADE_SAMPLES] - 0.4).abs() < 1e-5,
+            "got {}",
+            block[SWAP_FADE_SAMPLES]
+        );
     }
 }

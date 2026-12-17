@@ -154,7 +154,7 @@ pub fn detect_pitch_yin(
     let mut tau = min_tau;
     while tau <= max_tau {
         if cmndf_scratch[tau] < YIN_THRESHOLD {
-            while tau + 1 <= max_tau && cmndf_scratch[tau + 1] < cmndf_scratch[tau] {
+            while tau < max_tau && cmndf_scratch[tau + 1] < cmndf_scratch[tau] {
                 tau += 1;
             }
             best_tau = Some(tau);
@@ -218,7 +218,9 @@ mod tests {
 
     fn make_sine(freq_hz: f32, sample_rate: u32, len: usize) -> Vec<f32> {
         (0..len)
-            .map(|i| 0.3 * (2.0 * std::f32::consts::PI * freq_hz * i as f32 / sample_rate as f32).sin())
+            .map(|i| {
+                0.3 * (2.0 * std::f32::consts::PI * freq_hz * i as f32 / sample_rate as f32).sin()
+            })
             .collect()
     }
 

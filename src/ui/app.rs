@@ -743,8 +743,8 @@ impl AmpApp {
         self.load_error = None;
 
         // Restore pedal slot parameters
-        for idx in 0..MAX_PEDAL_SLOTS {
-            self.pedals[idx] = preset
+        for (idx, slot) in self.pedals.iter_mut().enumerate().take(MAX_PEDAL_SLOTS) {
+            *slot = preset
                 .pedals
                 .get(idx)
                 .map(|s| PedalSlotParams {
