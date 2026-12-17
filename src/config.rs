@@ -59,7 +59,7 @@ impl From<&AudioIoConfig> for AsioConfig {
 }
 
 /// Persisted UI layout and panel state.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     pub window_size: Option<[f32; 2]>,
@@ -68,19 +68,6 @@ pub struct UiConfig {
     pub show_pedal_library: Option<bool>,
     pub show_optional_fx: bool,
     pub show_youtube_panel: bool,
-}
-
-impl Default for UiConfig {
-    fn default() -> Self {
-        Self {
-            window_size: None,
-            show_tuner: false,
-            show_io_settings: false,
-            show_pedal_library: None,
-            show_optional_fx: false,
-            show_youtube_panel: false,
-        }
-    }
 }
 
 /// Persisted YouTube practice session preferences (metadata only — never stores media data).

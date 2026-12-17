@@ -875,11 +875,13 @@ mod tests {
         saved.tone.input_gain_db = 2.0;
         saved.tone.output_volume_db = -1.0;
 
-        let mut cli_preset = Preset::default();
-        cli_preset.nam_path = Some(PathBuf::from("preset/amp.nam"));
-        cli_preset.ir_path = Some(PathBuf::from("preset/cab.wav"));
-        cli_preset.input_gain_db = 7.0;
-        cli_preset.delay_enabled = true;
+        let cli_preset = Preset {
+            nam_path: Some(PathBuf::from("preset/amp.nam")),
+            ir_path: Some(PathBuf::from("preset/cab.wav")),
+            input_gain_db: 7.0,
+            delay_enabled: true,
+            ..Default::default()
+        };
 
         let cli = parse_args_from([
             "--device",

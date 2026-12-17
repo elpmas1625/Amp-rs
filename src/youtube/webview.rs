@@ -544,7 +544,9 @@ fn run_webview_thread(
         Ok(w) => w,
         Err(err) => {
             error!(error = %err, "Failed to create YouTube player window");
-            let _ = init_tx.send(Err(anyhow!("Failed to create YouTube player window: {err}")));
+            let _ = init_tx.send(Err(anyhow!(
+                "Failed to create YouTube player window: {err}"
+            )));
             return;
         }
     };
@@ -724,8 +726,16 @@ mod tests {
         .unwrap();
         assert!(js.contains("loadVideo(\"dQw4w9WgXcQ\", true)"));
 
-        assert!(command_to_js(&WebViewCommand::Play).unwrap().contains("play()"));
-        assert!(command_to_js(&WebViewCommand::Pause).unwrap().contains("pause()"));
+        assert!(
+            command_to_js(&WebViewCommand::Play)
+                .unwrap()
+                .contains("play()")
+        );
+        assert!(
+            command_to_js(&WebViewCommand::Pause)
+                .unwrap()
+                .contains("pause()")
+        );
         assert!(
             command_to_js(&WebViewCommand::HideAndPause)
                 .unwrap()

@@ -444,7 +444,8 @@ impl DelayEffect {
 
         for s in samples.iter_mut() {
             let input = *s;
-            self.smoothed_delay_samples += smooth_alpha * (target_delay - self.smoothed_delay_samples);
+            self.smoothed_delay_samples +=
+                smooth_alpha * (target_delay - self.smoothed_delay_samples);
 
             // Fractional read with linear interpolation
             let delay_s = self.smoothed_delay_samples;
@@ -731,13 +732,19 @@ mod tests {
         // Dry impulse at 0
         assert!(buf[0] > 0.5);
         // First echo around sample 4800
-        let first_echo = buf[4798..=4802].iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        let first_echo = buf[4798..=4802]
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0_f32, f32::max);
         assert!(
             first_echo > 0.35,
             "expected first echo around sample 4800, got {first_echo}"
         );
         // Second echo around sample 9600 should be quieter than first
-        let second_echo = buf[9598..=9602].iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        let second_echo = buf[9598..=9602]
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0_f32, f32::max);
         assert!(
             second_echo > 0.05 && second_echo < first_echo,
             "expected decaying second echo, first={first_echo}, second={second_echo}"
