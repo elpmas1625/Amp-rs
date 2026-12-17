@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?)$') {
+            throw "Tag '$tag' does not match SemVer format vX.Y.Z or vX.Y.Z-prerelease"
+          }
+          $tagVersion = $Matches[1]
+          $cargoToml = Get-Content -Path Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse package version from Cargo.toml"
+          }
+          $cargoVersion = $Matches[1]
+          if ($tagVersion -ne $cargoVersion) {
+            throw "Tag version '$tagVersion' does not match Cargo.toml version '$cargoVersion'"
+          }
+          Write-Host "Verified tag '$tag' matches Cargo.toml version '$cargoVersion'."
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure Windows ASIO / bindgen environment
+        run: |
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path (Join-Path $llvmBin 'libclang.dll'))) {
+            throw "libclang.dll not found under $llvmBin"
+          }
+          $asioSdk = ($env:TEMP -replace '\\', '/') + '/asio_sdk'
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CXXFLAGS=-I$asioSdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$asioSdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build and package release artifacts
+        run: .\scripts\package-release.ps1 -Version $env:GITHUB_REF_NAME -Build
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            dist/release/${{ github.ref_name }}/amp-rs-${{ github.ref_name }}-windows-x86_64.exe
+            dist/release/${{ github.ref_name }}/amp-rs-${{ github.ref_name }}-windows-x86_64.zip
+            dist/release/${{ github.ref_name }}/SHA256SUMS.txt
