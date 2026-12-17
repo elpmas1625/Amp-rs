@@ -515,26 +515,35 @@ fn run_webview_thread(
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::ControlFlow;
+    #[cfg(windows)]
+    use tao::platform::windows::WindowBuilderExtWindows;
     use tao::window::WindowBuilder;
     #[cfg(windows)]
     use wry::WebViewBuilderExtWindows;
     use wry::{WebContext, WebViewBuilder};
 
+    info!("Initializing YouTube Practice Player WebView2 thread");
     let event_loop = build_event_loop();
     let proxy = event_loop.create_proxy();
 
-    let window = match WindowBuilder::new()
+    // Use a distinct Win32 window class name so tao does NOT collide with eframe/winit's
+    // default "Window Class" registration (which would route tao's WM_NCCREATE into winit's
+    // WndProc and cause a 0xc0000005 access violation).
+    let window_builder = WindowBuilder::new()
         .with_title("Amp-rs — YouTube Practice Player")
         .with_inner_size(LogicalSize::new(
             DEFAULT_PLAYER_WIDTH,
             DEFAULT_PLAYER_HEIGHT,
         ))
         .with_min_inner_size(LogicalSize::new(MIN_PLAYER_WIDTH, MIN_PLAYER_HEIGHT))
-        .with_visible(true)
-        .build(&event_loop)
-    {
+        .with_visible(true);
+    #[cfg(windows)]
+    let window_builder = window_builder.with_window_classname("AmpRsYouTubePracticePlayerWindow");
+
+    let window = match window_builder.build(&event_loop) {
         Ok(w) => w,
         Err(err) => {
+            error!(error = %err, "Failed to create YouTube player window");
             let _ = init_tx.send(Err(anyhow!("Failed to create YouTube player window: {err}")));
             return;
         }

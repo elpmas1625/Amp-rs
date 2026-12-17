@@ -458,12 +458,93 @@ fn run_cli_mode(cli: CliArgs) -> Result<()> {
     Ok(())
 }
 
-fn init_tracing() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+fn default_log_file_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(local).join("Amp-rs").join("amp-rs.log"));
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".local/share/Amp-rs/amp-rs.log"))
+    }
+}
+
+struct LogFileWriter {
+    file: Arc<std::sync::Mutex<std::fs::File>>,
+}
+
+impl io::Write for LogFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.write_all(buf);
+            let _ = f.flush();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
+
+fn init_tracing(log_to_file: bool) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+
+    let opened_log: Option<(PathBuf, Arc<std::sync::Mutex<std::fs::File>>)> = if log_to_file {
+        default_log_file_path().and_then(|path| {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .ok()
+                .map(|f| (path, Arc::new(std::sync::Mutex::new(f))))
+        })
+    } else {
+        None
+    };
+
+    // Install a panic hook so any thread panic is persisted to the log file even in GUI mode.
+    let panic_file = opened_log.as_ref().map(|(_, f)| Arc::clone(f));
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let msg = format!("PANIC on thread '{thread_name}': {panic_info}\n");
+        if let Some(ref file_mutex) = panic_file
+            && let Ok(mut f) = file_mutex.lock()
+        {
+            use std::io::Write;
+            let _ = f.write_all(msg.as_bytes());
+            let _ = f.flush();
+        }
+        default_hook(panic_info);
+    }));
+
+    if let Some((path, file_arc)) = opened_log {
+        let make_writer = move || LogFileWriter {
+            file: Arc::clone(&file_arc),
+        };
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(make_writer)
+            .init();
+        info!(path = %path.display(), "Initialized file logging");
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
 }
 
 fn run_list_devices() -> Result<()> {
@@ -667,13 +748,13 @@ fn main() -> Result<()> {
 
     if cli.list_devices {
         win_console::attach_parent_console_if_needed();
-        init_tracing();
+        init_tracing(false);
         return run_list_devices();
     }
 
     if cli.cli_mode {
         let allocated_console = win_console::ensure_cli_console();
-        init_tracing();
+        init_tracing(false);
         let result = run_cli_mode(cli);
         if let Err(err) = result {
             if allocated_console {
@@ -688,7 +769,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    init_tracing();
+    init_tracing(true);
     if let Err(err) = run_gui_mode(cli) {
         win_console::attach_parent_console_if_needed();
         return Err(err);
