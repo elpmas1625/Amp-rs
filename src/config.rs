@@ -8,6 +8,7 @@ use crate::audio::asio_host::{
 };
 use crate::dsp::processor::DEFAULT_IR_PARTITION_SIZE;
 use crate::preset::Preset;
+use crate::youtube::session::YoutubeEntry;
 
 pub const APP_CONFIG_VERSION: u32 = 1;
 
@@ -66,6 +67,7 @@ pub struct UiConfig {
     pub show_io_settings: bool,
     pub show_pedal_library: Option<bool>,
     pub show_optional_fx: bool,
+    pub show_youtube_panel: bool,
 }
 
 impl Default for UiConfig {
@@ -76,6 +78,30 @@ impl Default for UiConfig {
             show_io_settings: false,
             show_pedal_library: None,
             show_optional_fx: false,
+            show_youtube_panel: false,
+        }
+    }
+}
+
+/// Persisted YouTube practice session preferences (metadata only — never stores media data).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct YoutubeConfig {
+    pub last_url: Option<String>,
+    pub history: Vec<YoutubeEntry>,
+    pub bookmarks: Vec<YoutubeEntry>,
+    pub playback_rate: f32,
+    pub volume: u8,
+}
+
+impl Default for YoutubeConfig {
+    fn default() -> Self {
+        Self {
+            last_url: None,
+            history: Vec::new(),
+            bookmarks: Vec::new(),
+            playback_rate: 1.0,
+            volume: 80,
         }
     }
 }
@@ -102,6 +128,7 @@ pub struct AppConfig {
     pub ir_partition_size: usize,
     pub ir_normalize: bool,
     pub ui: UiConfig,
+    pub youtube: YoutubeConfig,
 }
 
 impl Default for AppConfig {
@@ -114,6 +141,7 @@ impl Default for AppConfig {
             ir_partition_size: DEFAULT_IR_PARTITION_SIZE,
             ir_normalize: false,
             ui: UiConfig::default(),
+            youtube: YoutubeConfig::default(),
         }
     }
 }
@@ -126,10 +154,18 @@ impl AppConfig {
         #[cfg(windows)]
         {
             if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-                return Some(PathBuf::from(appdata).join(APP_DIR_NAME).join(CONFIG_FILE_NAME));
+                return Some(
+                    PathBuf::from(appdata)
+                        .join(APP_DIR_NAME)
+                        .join(CONFIG_FILE_NAME),
+                );
             }
             if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-                return Some(PathBuf::from(local).join(APP_DIR_NAME).join(CONFIG_FILE_NAME));
+                return Some(
+                    PathBuf::from(local)
+                        .join(APP_DIR_NAME)
+                        .join(CONFIG_FILE_NAME),
+                );
             }
             None
         }
@@ -235,6 +271,14 @@ mod tests {
         orig.ui.show_io_settings = true;
         orig.ui.show_pedal_library = Some(false);
         orig.ui.show_optional_fx = true;
+        orig.ui.show_youtube_panel = true;
+        orig.youtube.last_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
+        orig.youtube.playback_rate = 0.75;
+        orig.youtube.volume = 65;
+        orig.youtube.bookmarks.push(YoutubeEntry::new(
+            "dQw4w9WgXcQ",
+            Some("Blues Backing Track in Am".to_string()),
+        ));
 
         let json = orig.to_json_pretty().expect("serialize");
         let parsed = AppConfig::from_json_str(&json).expect("deserialize");
@@ -267,10 +311,8 @@ mod tests {
 
     #[test]
     fn save_and_load_file_round_trip() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "amp_rs_config_test_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("amp_rs_config_test_{}", std::process::id()));
         let path = tmp_dir.join("nested").join("config.json");
         let _ = std::fs::remove_dir_all(&tmp_dir);
 

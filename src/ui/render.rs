@@ -16,6 +16,10 @@ use crate::ui::widgets::{
     KnobSpec, led_indicator, meter_db_scale, power_toggle, rotary_knob, segmented_level_meter,
     status_chip, status_pill_led,
 };
+use crate::youtube::session::{
+    PLAYBACK_RATE_PRESETS, PlayerLifecycleState, PracticeTransportCommand,
+};
+use crate::youtube::url::format_timestamp;
 
 impl AmpApp {
     pub(super) fn active_pedal_count(&self) -> usize {
@@ -78,6 +82,12 @@ impl AmpApp {
                         ui.add_space(10.0);
                         self.render_gain_and_meters(ui);
                         ui.add_space(10.0);
+
+                        // --- YOUTUBE PRACTICE SESSION (Collapsible) ---
+                        if self.show_youtube_panel {
+                            self.render_youtube_practice_panel(ui);
+                            ui.add_space(10.0);
+                        }
 
                         // --- OPTIONAL FX & TOOLS (Collapsed by Default) ---
                         self.render_optional_fx_section(ui);
@@ -164,6 +174,31 @@ impl AmpApp {
                             if self.show_io_settings {
                                 self.refresh_device_lists();
                             }
+                        }
+
+                        // YouTube Practice Session toggle
+                        let yt_label = if self.show_youtube_panel {
+                            "YouTube ▲"
+                        } else if self.youtube_state.lifecycle.is_playing() {
+                            "YouTube ●"
+                        } else {
+                            "YouTube ▼"
+                        };
+                        let yt_btn = if self.show_youtube_panel {
+                            accent_button(yt_label, Palette::BG_CONTROL_ACTIVE, Color32::WHITE)
+                        } else if self.youtube_state.lifecycle.is_playing() {
+                            accent_button(yt_label, Palette::LED_GREEN_BG, Color32::WHITE)
+                        } else {
+                            egui::Button::new(RichText::new(yt_label).size(12.0))
+                        };
+                        if ui
+                            .add(yt_btn)
+                            .on_hover_text(
+                                "YouTube Practice Session (Official IFrame Player in WebView2)",
+                            )
+                            .clicked()
+                        {
+                            self.show_youtube_panel = !self.show_youtube_panel;
                         }
 
                         // Preset controls
@@ -2310,6 +2345,506 @@ impl AmpApp {
         if !open {
             self.show_about = false;
         }
+    }
+
+    fn render_youtube_practice_panel(&mut self, ui: &mut egui::Ui) {
+        let lifecycle = self.youtube_state.lifecycle;
+        let (pill_fg, pill_bg) = match lifecycle {
+            PlayerLifecycleState::Playing => (Palette::LED_GREEN, Palette::LED_GREEN_BG),
+            PlayerLifecycleState::Buffering => (Palette::ACCENT_CYAN, Palette::BG_SUBCARD),
+            PlayerLifecycleState::Paused | PlayerLifecycleState::Cued => {
+                (Palette::ACCENT_AMBER, Palette::BG_SUBCARD)
+            }
+            PlayerLifecycleState::Error => (Palette::LED_RED, Palette::LED_RED_BG),
+            PlayerLifecycleState::Closed
+            | PlayerLifecycleState::Unstarted
+            | PlayerLifecycleState::Ended => (Palette::TEXT_MUTED, Palette::BG_SUBCARD),
+        };
+
+        let card_accent = if lifecycle == PlayerLifecycleState::Playing {
+            Some(Palette::LED_GREEN)
+        } else {
+            None
+        };
+        rack_card(ui, card_accent, |ui| {
+            // Header Row: Title, Status Pill, Window Controls
+            ui.horizontal(|ui| {
+                ui.label(section_title("YOUTUBE PRACTICE SESSION"));
+                ui.add_space(6.0);
+                status_pill_led(
+                    ui,
+                    lifecycle.label(),
+                    pill_fg,
+                    pill_bg,
+                    lifecycle == PlayerLifecycleState::Playing
+                        || lifecycle == PlayerLifecycleState::Buffering,
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.youtube_state.window_open {
+                        if ui
+                            .button("Close Player")
+                            .on_hover_text("Pause playback and hide the YouTube player window")
+                            .clicked()
+                        {
+                            self.youtube_close_window();
+                        }
+                        if ui
+                            .button("Focus Player")
+                            .on_hover_text("Bring the visible YouTube player window to front")
+                            .clicked()
+                        {
+                            self.youtube_open_or_focus_window();
+                        }
+                    } else if ui
+                        .add(accent_button(
+                            "Open Player Window",
+                            Palette::BG_CONTROL_ACTIVE,
+                            Color32::WHITE,
+                        ))
+                        .on_hover_text(
+                            "Open the official YouTube IFrame Player in a separate visible window",
+                        )
+                        .clicked()
+                    {
+                        self.youtube_open_or_focus_window();
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+
+            // URL / Video ID Input Row
+            ui.horizontal(|ui| {
+                let input_w = (ui.available_width() - 175.0).max(160.0);
+                let resp = ui.add_sized(
+                    [input_w, 24.0],
+                    egui::TextEdit::singleline(&mut self.youtube_url_input)
+                        .hint_text("YouTube URL or Video ID (youtube.com/watch?v=..., youtu.be/...)"),
+                );
+                let enter_pressed =
+                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                if enter_pressed
+                    || ui
+                        .add(accent_button(
+                            "Load & Play",
+                            Palette::LED_GREEN_BG,
+                            Color32::WHITE,
+                        ))
+                        .clicked()
+                {
+                    self.youtube_load_from_input();
+                }
+
+                let has_video = self.youtube_state.video_id.is_some();
+                let is_bookmarked = self.youtube_is_current_bookmarked();
+                let star_label = if is_bookmarked { "★ Saved" } else { "☆ Save" };
+                if ui
+                    .add_enabled(has_video, egui::Button::new(star_label))
+                    .on_hover_text("Bookmark this video URL locally (no media data is stored)")
+                    .clicked()
+                {
+                    self.youtube_toggle_current_bookmark();
+                }
+            });
+
+            // Error notice (if any)
+            if let Some(ref err_msg) = self.youtube_state.last_error {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(Palette::LED_RED_BG)
+                    .stroke(Stroke::new(1.0_f32, Palette::LED_RED))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("⚠ {err_msg}"))
+                                .size(11.5)
+                                .color(Color32::from_rgb(255, 200, 200)),
+                        );
+                    });
+            }
+
+            ui.add_space(8.0);
+
+            // Transport, Seek, Speed & A-B Loop controls
+            let controls_enabled =
+                self.youtube_state.window_open && self.youtube_state.video_id.is_some();
+            sub_card(ui, Palette::BORDER, 1.0, |ui| {
+                // Now Playing title
+                let now_playing = match (
+                    self.youtube_state.video_title.as_deref(),
+                    self.youtube_state.video_id.as_deref(),
+                ) {
+                    (Some(title), Some(id)) if !title.trim().is_empty() => {
+                        format!("{title}  ({id})")
+                    }
+                    (_, Some(id)) => format!("Video ID: {id}"),
+                    _ => "No video loaded — paste a YouTube URL above to begin.".to_string(),
+                };
+                ui.label(
+                    RichText::new(now_playing)
+                        .size(12.0)
+                        .strong()
+                        .color(if self.youtube_state.video_id.is_some() {
+                            Palette::TEXT_PRIMARY
+                        } else {
+                            Palette::TEXT_MUTED
+                        }),
+                );
+
+                ui.add_space(6.0);
+
+                // Seek bar
+                let duration = self.youtube_state.duration_secs.max(0.0);
+                let mut display_time = if self.youtube_seek_dragging {
+                    self.youtube_seek_preview
+                } else {
+                    self.youtube_state.current_time_secs
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format_timestamp(display_time))
+                            .monospace()
+                            .size(11.5)
+                            .color(Palette::TEXT_SECONDARY),
+                    );
+
+                    let slider_w = (ui.available_width() - 60.0).max(120.0);
+                    let max_val = if duration > 0.0 { duration } else { 1.0 };
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = slider_w;
+                        let resp = ui.add_enabled(
+                            controls_enabled && duration > 0.0,
+                            egui::Slider::new(&mut display_time, 0.0..=max_val)
+                                .show_value(false),
+                        );
+                        if resp.dragged() {
+                            self.youtube_seek_dragging = true;
+                            self.youtube_seek_preview = display_time;
+                        } else if resp.drag_stopped() {
+                            self.youtube_seek_dragging = false;
+                            self.youtube_dispatch(PracticeTransportCommand::SeekTo(display_time));
+                        } else if resp.changed() {
+                            self.youtube_dispatch(PracticeTransportCommand::SeekTo(display_time));
+                        }
+                    });
+
+                    ui.label(
+                        RichText::new(format_timestamp(duration))
+                            .monospace()
+                            .size(11.5)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                });
+
+                ui.add_space(6.0);
+
+                // Transport + Volume row
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(controls_enabled, egui::Button::new("|<<"))
+                        .on_hover_text("Restart from beginning (or Loop Point A if enabled)")
+                        .clicked()
+                    {
+                        self.youtube_dispatch(PracticeTransportCommand::Restart);
+                    }
+                    if ui
+                        .add_enabled(controls_enabled, egui::Button::new("-5s"))
+                        .clicked()
+                    {
+                        let target = (self.youtube_state.current_time_secs - 5.0).max(0.0);
+                        self.youtube_dispatch(PracticeTransportCommand::SeekTo(target));
+                    }
+
+                    let play_label = if lifecycle.is_playing() {
+                        "⏸ Pause"
+                    } else {
+                        "▶ Play"
+                    };
+                    if ui
+                        .add_enabled(
+                            controls_enabled,
+                            accent_button(
+                                play_label,
+                                if lifecycle.is_playing() {
+                                    Palette::ACCENT_AMBER
+                                } else {
+                                    Palette::LED_GREEN_BG
+                                },
+                                Color32::WHITE,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.youtube_dispatch(PracticeTransportCommand::TogglePlayPause);
+                    }
+
+                    if ui
+                        .add_enabled(controls_enabled, egui::Button::new("+5s"))
+                        .clicked()
+                    {
+                        let target = (self.youtube_state.current_time_secs + 5.0)
+                            .min(duration.max(self.youtube_state.current_time_secs + 5.0));
+                        self.youtube_dispatch(PracticeTransportCommand::SeekTo(target));
+                    }
+
+                    ui.separator();
+
+                    // Mute & Volume
+                    let mute_label = if self.youtube_state.muted {
+                        "🔇 Muted"
+                    } else {
+                        "🔊 Vol"
+                    };
+                    if ui
+                        .add_enabled(controls_enabled, egui::Button::new(mute_label))
+                        .clicked()
+                    {
+                        self.youtube_dispatch(PracticeTransportCommand::SetMuted(
+                            !self.youtube_state.muted,
+                        ));
+                    }
+
+                    let mut vol = self.youtube_state.volume as i32;
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = 90.0;
+                        if ui
+                            .add_enabled(
+                                controls_enabled,
+                                egui::Slider::new(&mut vol, 0..=100).suffix("%"),
+                            )
+                            .changed()
+                        {
+                            self.youtube_dispatch(PracticeTransportCommand::SetVolume(
+                                vol.clamp(0, 100) as u8,
+                            ));
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Practice Support: Playback Speed & A-B Loop
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("SPEED")
+                            .strong()
+                            .size(10.5)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                    for &rate in PLAYBACK_RATE_PRESETS {
+                        let selected = (self.youtube_state.playback_rate - rate).abs() < 0.02;
+                        let label = format!("{rate:.2}x")
+                            .trim_end_matches('0')
+                            .trim_end_matches('.')
+                            .to_string();
+                        let label = if label.ends_with('x') {
+                            label
+                        } else {
+                            format!("{label}x")
+                        };
+                        let btn = if selected {
+                            accent_button(&label, Palette::BG_CONTROL_ACTIVE, Color32::WHITE)
+                        } else {
+                            egui::Button::new(RichText::new(&label).size(11.5))
+                        };
+                        if ui.add_enabled(controls_enabled, btn).clicked() {
+                            self.youtube_dispatch(PracticeTransportCommand::SetPlaybackRate(rate));
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("A-B LOOP")
+                            .strong()
+                            .size(10.5)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                    if ui
+                        .add_enabled(controls_enabled, egui::Button::new("Set A"))
+                        .on_hover_text("Set loop start point A to current playback position")
+                        .clicked()
+                    {
+                        self.youtube_state
+                            .ab_loop
+                            .set_a(self.youtube_state.current_time_secs);
+                    }
+                    if ui
+                        .add_enabled(controls_enabled, egui::Button::new("Set B"))
+                        .on_hover_text("Set loop end point B to current playback position")
+                        .clicked()
+                    {
+                        self.youtube_state
+                            .ab_loop
+                            .set_b(self.youtube_state.current_time_secs);
+                    }
+
+                    let ab_valid = self.youtube_state.ab_loop.is_valid();
+                    let loop_on = self.youtube_state.ab_loop.enabled && ab_valid;
+                    let loop_btn = if loop_on {
+                        accent_button("Loop: ON", Palette::LED_GREEN_BG, Color32::WHITE)
+                    } else {
+                        egui::Button::new(RichText::new("Loop: OFF").size(11.5))
+                    };
+                    if ui.add_enabled(controls_enabled && ab_valid, loop_btn).clicked() {
+                        self.youtube_state.ab_loop.enabled = !self.youtube_state.ab_loop.enabled;
+                    }
+
+                    if ui
+                        .add_enabled(
+                            self.youtube_state.ab_loop.point_a.is_some()
+                                || self.youtube_state.ab_loop.point_b.is_some(),
+                            egui::Button::new("Clear"),
+                        )
+                        .clicked()
+                    {
+                        self.youtube_state.ab_loop.clear();
+                    }
+
+                    let a_str = self
+                        .youtube_state
+                        .ab_loop
+                        .point_a
+                        .map(format_timestamp)
+                        .unwrap_or_else(|| "--:--".to_string());
+                    let b_str = self
+                        .youtube_state
+                        .ab_loop
+                        .point_b
+                        .map(format_timestamp)
+                        .unwrap_or_else(|| "--:--".to_string());
+                    ui.label(
+                        RichText::new(format!("[ {a_str} → {b_str} ]"))
+                            .monospace()
+                            .size(11.5)
+                            .color(if loop_on {
+                                Palette::LED_GREEN
+                            } else {
+                                Palette::TEXT_MUTED
+                            }),
+                    );
+                });
+            });
+
+            // Bookmarks & Recent History
+            if !self.youtube_history.is_empty() || !self.youtube_bookmarks.is_empty() {
+                ui.add_space(6.0);
+                sub_card(ui, Palette::BORDER, 1.0, |ui| {
+                    ui.horizontal(|ui| {
+                        let recent_label = format!("Recent ({})", self.youtube_history.len());
+                        let bm_label = format!("Bookmarks ({})", self.youtube_bookmarks.len());
+
+                        if ui
+                            .selectable_label(!self.youtube_show_bookmarks, recent_label)
+                            .clicked()
+                        {
+                            self.youtube_show_bookmarks = false;
+                        }
+                        if ui
+                            .selectable_label(self.youtube_show_bookmarks, bm_label)
+                            .clicked()
+                        {
+                            self.youtube_show_bookmarks = true;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+
+                    let mut load_request: Option<(String, Option<String>)> = None;
+                    let mut remove_idx: Option<usize> = None;
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("youtube_entries_scroll")
+                        .max_height(96.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let entries = if self.youtube_show_bookmarks {
+                                &self.youtube_bookmarks
+                            } else {
+                                &self.youtube_history
+                            };
+                            if entries.is_empty() {
+                                ui.label(
+                                    RichText::new("No saved items yet.")
+                                        .size(11.0)
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                            }
+                            for (idx, entry) in entries.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let is_current = self.youtube_state.video_id.as_deref()
+                                        == Some(entry.video_id.as_str());
+                                    let text = RichText::new(entry.display_label())
+                                        .size(11.5)
+                                        .color(if is_current {
+                                            Palette::ACCENT_AMBER
+                                        } else {
+                                            Palette::TEXT_PRIMARY
+                                        });
+                                    if ui
+                                        .add(egui::Button::new(text).frame(false))
+                                        .on_hover_text(&entry.url)
+                                        .clicked()
+                                    {
+                                        load_request =
+                                            Some((entry.video_id.clone(), entry.title.clone()));
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button("×")
+                                                .on_hover_text("Remove entry")
+                                                .clicked()
+                                            {
+                                                remove_idx = Some(idx);
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+
+                    if let Some(idx) = remove_idx {
+                        if self.youtube_show_bookmarks {
+                            if idx < self.youtube_bookmarks.len() {
+                                self.youtube_bookmarks.remove(idx);
+                            }
+                        } else if idx < self.youtube_history.len() {
+                            self.youtube_history.remove(idx);
+                        }
+                    }
+                    if let Some((vid, title)) = load_request {
+                        self.youtube_load_video_id(vid, title, true);
+                    }
+                });
+            }
+
+            // Audio Coexistence Guidance (OS-level WASAPI mixing vs Exclusive ASIO)
+            ui.add_space(6.0);
+            let is_asio_out = self.asio_config.output_mode == OutputMode::Asio;
+            let guide_text = if is_asio_out {
+                "Audio Tip: YouTube audio outputs via Windows standard audio (WASAPI) and is never captured by Amp-rs. If your ASIO driver is exclusive and mutes YouTube, switch Audio I/O → Output Mode to WASAPI (or use a multi-client ASIO driver such as Yamaha Steinberg USB ASIO)."
+            } else {
+                "Audio Mode: WASAPI output active — Amp-rs guitar audio and YouTube audio mix naturally via Windows audio with zero impact on DSP latency."
+            };
+            ui.label(
+                RichText::new(guide_text)
+                    .size(10.5)
+                    .color(if is_asio_out {
+                        Palette::ACCENT_AMBER
+                    } else {
+                        Palette::TEXT_MUTED
+                    }),
+            );
+        });
     }
 }
 

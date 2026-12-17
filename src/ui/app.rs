@@ -10,7 +10,7 @@ use tracing::{error, info, warn};
 use crate::audio::asio_host::{
     AsioConfig, AsioHost, OutputMode, list_asio_devices, list_wasapi_output_devices,
 };
-use crate::config::{APP_CONFIG_VERSION, AppConfig, AudioIoConfig, UiConfig};
+use crate::config::{APP_CONFIG_VERSION, AppConfig, AudioIoConfig, UiConfig, YoutubeConfig};
 use crate::dsp::effects::{DelayParams, EqParams, NoiseGateParams, ReverbParams};
 use crate::dsp::processor::{
     CabIrSummary, CabStage, MAX_PEDAL_SLOTS, NamModelSummary, NamStage, PedalSlotParams,
@@ -20,6 +20,13 @@ use crate::dsp::tuner::{GuitarTuner, TunerReading};
 use crate::preset::{PRESET_FORMAT_VERSION, PedalPresetSlot, Preset};
 use crate::state::{DspCommand, SharedState};
 use crate::ui::theme::configure_visuals_and_fonts;
+use crate::youtube::session::{
+    MAX_HISTORY_ENTRIES, PlayerLifecycleState, PracticePlaybackSnapshot, PracticeSessionBus,
+    PracticeSessionHandle, PracticeTransportCommand, YoutubeEntry, describe_youtube_error,
+    record_history_entry, toggle_bookmark, update_entry_title,
+};
+use crate::youtube::url::{canonical_watch_url, extract_video_id};
+use crate::youtube::webview::{WebViewCommand, WebViewEvent, YoutubeWebViewHost};
 
 /// Active tab inside the collapsible Optional FX & Tools rack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +46,7 @@ pub struct GuiLaunchConfig {
     pub initial_tone: Preset,
     pub initial_preset_name: Option<String>,
     pub ui: UiConfig,
+    pub youtube: YoutubeConfig,
     pub config_path: Option<PathBuf>,
     pub startup_warnings: Vec<String>,
 }
@@ -224,6 +232,19 @@ pub struct AmpApp {
     pub(super) show_about: bool,
     pub(super) about_show_full_license: bool,
 
+    // YouTube Practice Session state (official IFrame Player via WebView2)
+    pub(super) show_youtube_panel: bool,
+    pub(super) youtube_url_input: String,
+    pub(super) youtube_state: PracticePlaybackSnapshot,
+    pub(super) youtube_history: Vec<YoutubeEntry>,
+    pub(super) youtube_bookmarks: Vec<YoutubeEntry>,
+    pub(super) youtube_show_bookmarks: bool,
+    pub(super) youtube_seek_dragging: bool,
+    pub(super) youtube_seek_preview: f64,
+    youtube_host: Option<YoutubeWebViewHost>,
+    youtube_bus: PracticeSessionBus,
+    last_ab_loop_seek: Option<Instant>,
+
     // Persistent config auto-save & startup fallback notices
     config_path: Option<PathBuf>,
     window_size: Option<[f32; 2]>,
@@ -338,6 +359,18 @@ impl AmpApp {
         let wasapi_devices = list_wasapi_output_devices().unwrap_or_default();
         let (load_tx, load_rx) = mpsc::channel();
 
+        let youtube_state = PracticePlaybackSnapshot {
+            playback_rate: if launch.youtube.playback_rate.is_finite() {
+                launch.youtube.playback_rate.clamp(0.25, 2.0)
+            } else {
+                1.0
+            },
+            volume: launch.youtube.volume.min(100),
+            ..Default::default()
+        };
+        let youtube_bus = PracticeSessionBus::new(youtube_state.clone());
+        let youtube_url_input = launch.youtube.last_url.unwrap_or_default();
+
         let now = Instant::now();
         let mut app = Self {
             state,
@@ -388,6 +421,17 @@ impl AmpApp {
             optional_tab: OptionalTab::GateEq,
             show_about: false,
             about_show_full_license: false,
+            show_youtube_panel: launch.ui.show_youtube_panel,
+            youtube_url_input,
+            youtube_state,
+            youtube_history: launch.youtube.history,
+            youtube_bookmarks: launch.youtube.bookmarks,
+            youtube_show_bookmarks: false,
+            youtube_seek_dragging: false,
+            youtube_seek_preview: 0.0,
+            youtube_host: None,
+            youtube_bus,
+            last_ab_loop_seek: None,
             config_path: launch.config_path,
             window_size: launch.ui.sanitized_window_size(),
             last_saved_config: AppConfig::default(),
@@ -449,6 +493,18 @@ impl AmpApp {
                 show_io_settings: self.show_io_settings,
                 show_pedal_library: Some(self.show_pedal_library),
                 show_optional_fx: self.show_optional_fx,
+                show_youtube_panel: self.show_youtube_panel,
+            },
+            youtube: YoutubeConfig {
+                last_url: if self.youtube_url_input.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.youtube_url_input.trim().to_string())
+                },
+                history: self.youtube_history.clone(),
+                bookmarks: self.youtube_bookmarks.clone(),
+                playback_rate: self.youtube_state.playback_rate,
+                volume: self.youtube_state.volume,
             },
         }
     }
@@ -1209,6 +1265,305 @@ impl AmpApp {
             }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // YouTube Practice Session Controller (Official IFrame Player API / WebView2)
+    // -------------------------------------------------------------------------
+
+    /// Returns a cloneable synchronization handle for future Recording/Playback integration.
+    #[allow(dead_code)]
+    pub fn practice_session_handle(&self) -> PracticeSessionHandle {
+        self.youtube_bus.handle()
+    }
+
+    fn ensure_youtube_window(&mut self) -> bool {
+        if let Some(ref host) = self.youtube_host {
+            if host.send(WebViewCommand::Show) {
+                self.youtube_state.window_open = true;
+                return true;
+            }
+            // Worker thread died; respawn cleanly.
+            self.youtube_host = None;
+        }
+
+        match YoutubeWebViewHost::spawn() {
+            Ok(host) => {
+                self.youtube_host = Some(host);
+                self.youtube_state.window_open = true;
+                self.youtube_state.last_error = None;
+                if self.youtube_state.lifecycle == PlayerLifecycleState::Closed {
+                    self.youtube_state.lifecycle = PlayerLifecycleState::Unstarted;
+                }
+                true
+            }
+            Err(err) => {
+                error!(error = %err, "Failed to open YouTube WebView2 player window");
+                self.youtube_state.window_open = false;
+                self.youtube_state.lifecycle = PlayerLifecycleState::Error;
+                self.youtube_state.last_error = Some(format!("{err:#}"));
+                false
+            }
+        }
+    }
+
+    pub(super) fn youtube_open_or_focus_window(&mut self) {
+        if self.ensure_youtube_window()
+            && let Some(video_id) = self.youtube_state.video_id.clone()
+            && self.youtube_state.lifecycle == PlayerLifecycleState::Closed
+        {
+            self.youtube_load_video_id(video_id, self.youtube_state.video_title.clone(), false);
+        }
+    }
+
+    pub(super) fn youtube_close_window(&mut self) {
+        if let Some(ref host) = self.youtube_host {
+            let _ = host.send(WebViewCommand::HideAndPause);
+        }
+        self.youtube_state.window_open = false;
+        self.youtube_state.lifecycle = PlayerLifecycleState::Closed;
+    }
+
+    pub(super) fn youtube_load_from_input(&mut self) {
+        let raw = self.youtube_url_input.trim().to_string();
+        if raw.is_empty() {
+            self.youtube_state.last_error =
+                Some("Enter a YouTube URL or 11-character Video ID.".to_string());
+            return;
+        }
+        let Some(video_id) = extract_video_id(&raw) else {
+            self.youtube_state.last_error = Some(
+                "Could not parse a YouTube Video ID. Paste a youtube.com/watch?v=..., youtu.be/..., or 11-char ID."
+                    .to_string(),
+            );
+            return;
+        };
+        self.youtube_load_video_id(video_id, None, true);
+    }
+
+    pub(super) fn youtube_load_video_id(
+        &mut self,
+        video_id: String,
+        title: Option<String>,
+        autoplay: bool,
+    ) {
+        if !self.ensure_youtube_window() {
+            return;
+        }
+
+        let switched_video = self.youtube_state.video_id.as_deref() != Some(video_id.as_str());
+        if switched_video {
+            self.youtube_state.ab_loop.clear();
+            self.youtube_state.current_time_secs = 0.0;
+            self.youtube_state.duration_secs = 0.0;
+            self.youtube_state.video_title = title.clone();
+        }
+
+        let canonical = canonical_watch_url(&video_id);
+        self.youtube_url_input = canonical;
+        self.youtube_state.video_id = Some(video_id.clone());
+        self.youtube_state.last_error = None;
+
+        record_history_entry(
+            &mut self.youtube_history,
+            YoutubeEntry::new(video_id.clone(), title),
+            MAX_HISTORY_ENTRIES,
+        );
+
+        if let Some(ref host) = self.youtube_host {
+            let _ = host.send(WebViewCommand::SetVolume(self.youtube_state.volume));
+            let _ = host.send(WebViewCommand::SetMuted(self.youtube_state.muted));
+            let _ = host.send(WebViewCommand::SetPlaybackRate(
+                self.youtube_state.playback_rate,
+            ));
+            let _ = host.send(WebViewCommand::LoadVideo { video_id, autoplay });
+        }
+    }
+
+    pub(super) fn youtube_dispatch(&mut self, cmd: PracticeTransportCommand) {
+        match cmd {
+            PracticeTransportCommand::LoadVideo { video_id, autoplay } => {
+                self.youtube_load_video_id(video_id, None, autoplay);
+            }
+            PracticeTransportCommand::Play => {
+                if self.ensure_youtube_window()
+                    && let Some(ref host) = self.youtube_host
+                {
+                    let _ = host.send(WebViewCommand::Play);
+                }
+            }
+            PracticeTransportCommand::Pause => {
+                if let Some(ref host) = self.youtube_host {
+                    let _ = host.send(WebViewCommand::Pause);
+                }
+            }
+            PracticeTransportCommand::TogglePlayPause => {
+                if self.youtube_state.lifecycle.is_playing() {
+                    self.youtube_dispatch(PracticeTransportCommand::Pause);
+                } else {
+                    self.youtube_dispatch(PracticeTransportCommand::Play);
+                }
+            }
+            PracticeTransportCommand::SeekTo(secs) => {
+                let target = if secs.is_finite() && secs >= 0.0 {
+                    secs
+                } else {
+                    0.0
+                };
+                self.youtube_state.current_time_secs = target;
+                if let Some(ref host) = self.youtube_host {
+                    let _ = host.send(WebViewCommand::SeekTo(target));
+                }
+            }
+            PracticeTransportCommand::Restart => {
+                let target = self.youtube_state.ab_loop.restart_position();
+                if self.ensure_youtube_window()
+                    && let Some(ref host) = self.youtube_host
+                {
+                    self.youtube_state.current_time_secs = target;
+                    let _ = host.send(WebViewCommand::SeekTo(target));
+                    let _ = host.send(WebViewCommand::Play);
+                }
+            }
+            PracticeTransportCommand::SetPlaybackRate(rate) => {
+                let clamped = if rate.is_finite() {
+                    rate.clamp(0.25, 2.0)
+                } else {
+                    1.0
+                };
+                self.youtube_state.playback_rate = clamped;
+                if let Some(ref host) = self.youtube_host {
+                    let _ = host.send(WebViewCommand::SetPlaybackRate(clamped));
+                }
+            }
+            PracticeTransportCommand::SetVolume(vol) => {
+                let clamped = vol.min(100);
+                self.youtube_state.volume = clamped;
+                if let Some(ref host) = self.youtube_host {
+                    let _ = host.send(WebViewCommand::SetVolume(clamped));
+                }
+            }
+            PracticeTransportCommand::SetMuted(muted) => {
+                self.youtube_state.muted = muted;
+                if let Some(ref host) = self.youtube_host {
+                    let _ = host.send(WebViewCommand::SetMuted(muted));
+                }
+            }
+            PracticeTransportCommand::OpenWindow => {
+                self.youtube_open_or_focus_window();
+            }
+            PracticeTransportCommand::CloseWindow => {
+                self.youtube_close_window();
+            }
+        }
+    }
+
+    pub(super) fn youtube_is_current_bookmarked(&self) -> bool {
+        let Some(ref vid) = self.youtube_state.video_id else {
+            return false;
+        };
+        self.youtube_bookmarks.iter().any(|e| e.video_id == *vid)
+    }
+
+    pub(super) fn youtube_toggle_current_bookmark(&mut self) {
+        let Some(vid) = self.youtube_state.video_id.clone() else {
+            return;
+        };
+        let entry = YoutubeEntry::new(vid, self.youtube_state.video_title.clone());
+        toggle_bookmark(&mut self.youtube_bookmarks, entry);
+    }
+
+    fn poll_youtube_events(&mut self) {
+        // 1. Drain any transport commands queued by external subsystems (e.g. future recorder).
+        for cmd in self.youtube_bus.drain_commands() {
+            self.youtube_dispatch(cmd);
+        }
+
+        // 2. Drain events emitted by the WebView2 YouTube player window.
+        let events = self
+            .youtube_host
+            .as_ref()
+            .map(YoutubeWebViewHost::drain_events)
+            .unwrap_or_default();
+
+        let now = Instant::now();
+        for ev in events {
+            match ev {
+                WebViewEvent::WindowOpened => {
+                    self.youtube_state.window_open = true;
+                    if self.youtube_state.lifecycle == PlayerLifecycleState::Closed {
+                        self.youtube_state.lifecycle = PlayerLifecycleState::Unstarted;
+                    }
+                }
+                WebViewEvent::WindowClosed => {
+                    self.youtube_state.window_open = false;
+                    self.youtube_state.lifecycle = PlayerLifecycleState::Closed;
+                }
+                WebViewEvent::PlayerReady => {
+                    self.youtube_state.last_error = None;
+                }
+                WebViewEvent::StateUpdate {
+                    lifecycle,
+                    current_time_secs,
+                    duration_secs,
+                    playback_rate,
+                    available_rates,
+                    volume,
+                    muted,
+                    video_id,
+                    title,
+                } => {
+                    self.youtube_state.lifecycle = lifecycle;
+                    if !self.youtube_seek_dragging {
+                        self.youtube_state.current_time_secs = current_time_secs;
+                    }
+                    self.youtube_state.duration_secs = duration_secs;
+                    self.youtube_state.playback_rate = playback_rate;
+                    if !available_rates.is_empty() {
+                        self.youtube_state.available_rates = available_rates;
+                    }
+                    self.youtube_state.volume = volume;
+                    self.youtube_state.muted = muted;
+
+                    if let Some(vid) = video_id {
+                        self.youtube_state.video_id = Some(vid.clone());
+                        if let Some(ref t) = title {
+                            self.youtube_state.video_title = Some(t.clone());
+                            update_entry_title(&mut self.youtube_history, &vid, t);
+                            update_entry_title(&mut self.youtube_bookmarks, &vid, t);
+                        }
+                    } else if let Some(t) = title {
+                        self.youtube_state.video_title = Some(t);
+                    }
+
+                    // Enforce A-B repeat via official IFrame API `seekTo(point_a, true)`.
+                    if lifecycle == PlayerLifecycleState::Playing
+                        && let Some(target_a) =
+                            self.youtube_state.ab_loop.loop_target(current_time_secs)
+                    {
+                        let debounced = self
+                            .last_ab_loop_seek
+                            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(400));
+                        if !debounced {
+                            self.last_ab_loop_seek = Some(now);
+                            if let Some(ref host) = self.youtube_host {
+                                let _ = host.send(WebViewCommand::SeekTo(target_a));
+                            }
+                        }
+                    }
+                }
+                WebViewEvent::YoutubeError(code) => {
+                    self.youtube_state.lifecycle = PlayerLifecycleState::Error;
+                    self.youtube_state.last_error = Some(describe_youtube_error(code));
+                }
+                WebViewEvent::RuntimeError(msg) => {
+                    self.youtube_state.last_error = Some(msg);
+                }
+            }
+        }
+
+        // 3. Publish latest playback state snapshot to any observers.
+        self.youtube_bus.publish_snapshot(&self.youtube_state);
+    }
 }
 
 impl eframe::App for AmpApp {
@@ -1220,6 +1575,9 @@ impl eframe::App for AmpApp {
 
         // 2. Receive any completed background .nam / .wav loads and hot-swap them lock-free.
         self.poll_background_loads();
+
+        // 2b. Poll YouTube Practice Player WebView2 events & external session commands.
+        self.poll_youtube_events();
 
         // 3. Update level meters, smoothed DSP CPU telemetry, and optional tuner.
         self.update_meters_and_telemetry();
@@ -1241,6 +1599,8 @@ impl eframe::App for AmpApp {
             || self.loading_pedals.iter().any(|&l| l)
         {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.youtube_state.window_open {
+            ctx.request_repaint_after(Duration::from_millis(200));
         } else if self.pending_config_save_since.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1250,6 +1610,9 @@ impl eframe::App for AmpApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_app_config_now();
+        if let Some(ref mut yt) = self.youtube_host {
+            yt.shutdown();
+        }
         self.state.running.store(false, Ordering::Relaxed);
         self.stop_audio_engine();
     }
