@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🎸 Amp-rs
+<img src="resources/icon.png" alt="Amp-rs Icon" width="96" />
+
+# Amp-rs
 
 **Low-latency Pure Rust standalone guitar amp simulator for Windows (ASIO / WASAPI)**  
 Powered by [NeuralAmpModeler-rs](https://crates.io/crates/NeuralAmpModeler-rs)
