@@ -602,11 +602,15 @@ fn run_gui_mode(cli: CliArgs) -> Result<()> {
     );
 
     let initial_size = launch.ui.sanitized_window_size().unwrap_or([820.0, 660.0]);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Amp-rs — Guitar Amp Simulator")
+        .with_inner_size(initial_size)
+        .with_min_inner_size([600.0, 520.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Amp-rs — Guitar Amp Simulator")
-            .with_inner_size(initial_size)
-            .with_min_inner_size([600.0, 520.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -618,6 +622,18 @@ fn run_gui_mode(cli: CliArgs) -> Result<()> {
     .map_err(|err| anyhow!("GUI runtime error: {err}"))?;
 
     Ok(())
+}
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../resources/icon.png");
+
+fn load_app_icon() -> Option<egui::IconData> {
+    match eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
+        Ok(icon) => Some(icon),
+        Err(err) => {
+            warn!(error = %err, "Failed to decode embedded application icon");
+            None
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -817,5 +833,13 @@ mod tests {
         assert!(launch.initial_tone.ir_bypass);
         assert!(launch.initial_tone.delay_enabled);
         assert_eq!(launch.initial_preset_name.as_deref(), Some("MyPreset"));
+    }
+
+    #[test]
+    fn embedded_app_icon_decodes_as_rgba() {
+        let icon = load_app_icon().expect("embedded icon.png should decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), (256 * 256 * 4) as usize);
     }
 }
