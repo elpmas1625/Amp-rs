@@ -8,6 +8,7 @@ use crate::audio::asio_host::{
 };
 use crate::dsp::processor::DEFAULT_IR_PARTITION_SIZE;
 use crate::preset::Preset;
+use crate::recorder::TimeSignature;
 use crate::youtube::session::YoutubeEntry;
 
 pub const APP_CONFIG_VERSION: u32 = 1;
@@ -68,6 +69,40 @@ pub struct UiConfig {
     pub show_pedal_library: Option<bool>,
     pub show_optional_fx: bool,
     pub show_youtube_panel: bool,
+    pub show_recorder_panel: bool,
+}
+
+/// Persisted Recorder, Playback & Metronome preferences.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecorderConfig {
+    pub bpm: f32,
+    pub time_signature: TimeSignature,
+    pub metronome_volume: f32,
+    pub count_in_bars: u8,
+    pub metronome_sync_to_track: bool,
+    pub playback_volume: f32,
+    pub playback_loop: bool,
+    pub youtube_sync_enabled: bool,
+    pub youtube_sync_offset_ms: i32,
+    pub recordings_dir: Option<PathBuf>,
+}
+
+impl Default for RecorderConfig {
+    fn default() -> Self {
+        Self {
+            bpm: 120.0,
+            time_signature: TimeSignature::FOUR_FOUR,
+            metronome_volume: 0.65,
+            count_in_bars: 1,
+            metronome_sync_to_track: true,
+            playback_volume: 0.85,
+            playback_loop: false,
+            youtube_sync_enabled: false,
+            youtube_sync_offset_ms: 0,
+            recordings_dir: None,
+        }
+    }
 }
 
 /// Persisted YouTube practice session preferences (metadata only — never stores media data).
@@ -116,6 +151,7 @@ pub struct AppConfig {
     pub ir_normalize: bool,
     pub ui: UiConfig,
     pub youtube: YoutubeConfig,
+    pub recorder: RecorderConfig,
 }
 
 impl Default for AppConfig {
@@ -129,6 +165,7 @@ impl Default for AppConfig {
             ir_normalize: false,
             ui: UiConfig::default(),
             youtube: YoutubeConfig::default(),
+            recorder: RecorderConfig::default(),
         }
     }
 }
@@ -259,6 +296,14 @@ mod tests {
         orig.ui.show_pedal_library = Some(false);
         orig.ui.show_optional_fx = true;
         orig.ui.show_youtube_panel = true;
+        orig.ui.show_recorder_panel = true;
+        orig.recorder.bpm = 135.0;
+        orig.recorder.time_signature = TimeSignature::THREE_FOUR;
+        orig.recorder.count_in_bars = 2;
+        orig.recorder.playback_volume = 0.75;
+        orig.recorder.playback_loop = true;
+        orig.recorder.youtube_sync_enabled = true;
+        orig.recorder.youtube_sync_offset_ms = -35;
         orig.youtube.last_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
         orig.youtube.playback_rate = 0.75;
         orig.youtube.volume = 65;

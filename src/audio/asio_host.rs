@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::dsp::processor::{Processor, ProcessorConfig, ProcessorSummary};
+use crate::recorder::RecordingMetadata;
+use crate::recorder::engine::{
+    RecorderAudioEngine, RecorderCommand, RecordingWorkerEvent, RecordingWorkerHandle,
+};
 use crate::state::{
     DSP_QUEUE_CAPACITY, DspAudioHandle, DspCommand, DspUiHandle, SharedState, create_dsp_queues,
 };
@@ -29,6 +34,10 @@ const OUTPUT_MONO_SCRATCH_CAPACITY: usize = 4096;
 
 /// Lock-free ring buffer capacity for streaming dry guitar input to the UI tuner.
 const TUNER_RING_BUFFER_CAPACITY: usize = 8192;
+
+/// Lock-free SPSC ring buffer capacity for streaming post-DSP guitar output to the WAV writer worker.
+/// (~4 seconds at 48 kHz so disk I/O jitter never stalls or drops samples in the audio callback.)
+const RECORDING_RING_BUFFER_CAPACITY: usize = 192_000;
 
 /// Output backend selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -94,6 +103,7 @@ pub struct ActiveStreamInfo {
 pub struct AsioHost {
     _input_stream: Stream,
     _output_stream: Stream,
+    rec_worker: RecordingWorkerHandle,
     dsp_ui: DspUiHandle,
     tuner_cons: HeapCons<f32>,
     pub info: ActiveStreamInfo,
@@ -217,6 +227,8 @@ impl AsioHost {
         let (producer, consumer) = rb.split();
         let tuner_rb = HeapRb::<f32>::new(TUNER_RING_BUFFER_CAPACITY);
         let (tuner_prod, tuner_cons) = tuner_rb.split();
+        let rec_rb = HeapRb::<f32>::new(RECORDING_RING_BUFFER_CAPACITY);
+        let (rec_prod, rec_cons) = rec_rb.split();
 
         let input_stream = build_input_stream(
             &input_device,
@@ -239,12 +251,15 @@ impl AsioHost {
         let processor = Processor::build(dsp_config, out_config.sample_rate)?;
         let dsp_summary = processor.summary().clone();
         let (dsp_ui, dsp_audio) = create_dsp_queues(DSP_QUEUE_CAPACITY);
+        let recorder = RecorderAudioEngine::new(out_config.sample_rate, rec_prod);
+        let rec_worker = RecordingWorkerHandle::spawn(rec_cons, out_config.sample_rate);
         let output_stream = build_output_stream(
             out_device_ref,
             out_config,
             out_format,
             consumer,
             processor,
+            recorder,
             dsp_audio,
             state,
             max_buffered_samples,
@@ -294,6 +309,7 @@ impl AsioHost {
         Ok(Self {
             _input_stream: input_stream,
             _output_stream: output_stream,
+            rec_worker,
             dsp_ui,
             tuner_cons,
             info,
@@ -303,6 +319,29 @@ impl AsioHost {
     /// Sends a lock-free DSP hot-swap command (NAM model or Cabinet IR) to the audio thread.
     pub fn send_dsp_command(&mut self, cmd: DspCommand) -> std::result::Result<(), DspCommand> {
         self.dsp_ui.send_command(cmd)
+    }
+
+    /// Sends a lock-free recording/playback/metronome command to the audio thread.
+    pub fn send_recorder_command(
+        &mut self,
+        cmd: RecorderCommand,
+    ) -> std::result::Result<(), DspCommand> {
+        self.dsp_ui.send_command(DspCommand::Recorder(cmd))
+    }
+
+    /// Instructs the background WAV writer worker to open `wav_path` and begin draining samples.
+    pub fn start_recording_worker(&self, wav_path: PathBuf, metadata: RecordingMetadata) {
+        self.rec_worker.start_recording(wav_path, metadata);
+    }
+
+    /// Instructs the background WAV writer worker to flush and finalize the current recording.
+    pub fn stop_recording_worker(&self) {
+        self.rec_worker.stop_recording();
+    }
+
+    /// Drains completed/error events from the background WAV writer worker.
+    pub fn drain_recording_events(&self) -> Vec<RecordingWorkerEvent> {
+        self.rec_worker.drain_events()
     }
 
     /// Drains and safely drops old DSP stages returned from the audio thread.
@@ -478,6 +517,7 @@ fn build_output_stream(
     sample_format: SampleFormat,
     consumer: HeapCons<f32>,
     processor: Processor,
+    recorder: RecorderAudioEngine,
     dsp_audio: DspAudioHandle,
     state: Arc<SharedState>,
     drift_bounds: Option<(usize, usize)>,
@@ -488,6 +528,7 @@ fn build_output_stream(
             config,
             consumer,
             processor,
+            recorder,
             dsp_audio,
             state,
             drift_bounds,
@@ -497,6 +538,7 @@ fn build_output_stream(
             config,
             consumer,
             processor,
+            recorder,
             dsp_audio,
             state,
             drift_bounds,
@@ -506,6 +548,7 @@ fn build_output_stream(
             config,
             consumer,
             processor,
+            recorder,
             dsp_audio,
             state,
             drift_bounds,
@@ -515,6 +558,7 @@ fn build_output_stream(
             config,
             consumer,
             processor,
+            recorder,
             dsp_audio,
             state,
             drift_bounds,
@@ -524,6 +568,7 @@ fn build_output_stream(
             config,
             consumer,
             processor,
+            recorder,
             dsp_audio,
             state,
             drift_bounds,
@@ -532,11 +577,13 @@ fn build_output_stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_typed_output_stream<T>(
     device: &Device,
     config: StreamConfig,
     mut consumer: HeapCons<f32>,
     mut processor: Processor,
+    mut recorder: RecorderAudioEngine,
     mut dsp_audio: DspAudioHandle,
     state: Arc<SharedState>,
     drift_bounds: Option<(usize, usize)>,
@@ -556,9 +603,16 @@ where
                 let start = Instant::now();
                 let zero_sample = T::from_sample(0.0_f32);
 
-                // Poll lock-free hot-swap queue; old stages go into trash_prod (never dropped here).
+                // Poll lock-free hot-swap queue; old stages/tracks go into trash_prod (never dropped here).
                 while let Some(cmd) = dsp_audio.cmd_cons.try_pop() {
-                    processor.apply_command(cmd, &mut dsp_audio.trash_prod);
+                    match cmd {
+                        DspCommand::Recorder(rcmd) => {
+                            recorder.apply_command(rcmd, &mut dsp_audio.trash_prod, &state);
+                        }
+                        other => {
+                            processor.apply_command(other, &mut dsp_audio.trash_prod);
+                        }
+                    }
                 }
 
                 if let Some((high_water, target)) = drift_bounds {
@@ -569,6 +623,7 @@ where
                 }
 
                 let params = state.read_dsp_params();
+                let rec_params = state.read_recorder_params();
 
                 let total_frames = data.len() / channels;
                 let mut out_peak: f32 = 0.0;
@@ -588,7 +643,11 @@ where
                         };
                     }
 
+                    // 1. Guitar DSP chain only
                     processor.process_block(mono, &params);
+
+                    // 2. Guitar-only recording tap -> playback track mix -> metronome mix -> safety limiter
+                    recorder.process_post_dsp(mono, &rec_params, &state);
 
                     for (frame, &processed) in chunk.chunks_exact_mut(channels).zip(mono.iter()) {
                         out_peak = out_peak.max(processed.abs());

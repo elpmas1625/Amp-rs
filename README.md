@@ -56,6 +56,7 @@ Windows 環境（**YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2** 等の ASIO オー�
 | **🎚️ Built-in DSP Effects** | **Noise Gate**（アンプ前段・ヒステリシス/ホールド付）、**3-Band Tone Stack EQ**（`f64` Biquad: 120 Hz / 800 Hz / 3.2 kHz）、**Delay**（フィードバック LPF 付）＆ **Freeverb Reverb**（キャビネット後段） |
 | **🎵 Chromatic Tuner & Presets** | YIN ピッチ検出＋セント針メーターのクロマチックチューナー、`.json` プリセット保存/読込、終了時オートセーブ＆起動時自動復元 |
 | **📺 YouTube Practice Player** | Windows WebView2 上の **公式 YouTube IFrame Player API** を別ウィンドウで可視表示。URL / 動画 ID 読込、再生速度変更（`0.5x`〜`1.5x`）、A-B 区間リピート、履歴・ブックマーク保存に対応（音声キャプチャ・ダウンロード非実施） |
+| **🎙️ Guitar Recorder & Metronome** | ギター DSP 出力のみを SPSC リングバッファ経由で `.wav` 録音（YouTube 音声・メトロノーム・再生トラック音は非混入）。サンプルカウンタ駆動のジッターレスメトロノーム（BPM・拍子・カウントイン・録音時 BPM の再生自動同期）、重ね弾きモニター、YouTube 同期スタート＆オフセット調整に対応 |
 | **🛡️ Lock-Free & Safety** | オーディオコールバック内のヒープ確保・ロックを排除。SPSC ホットスワップ（64-sample フェードイン）＋ NaN/Inf 遮断 & $C^1$ ソフトリミッターで聴覚と機材を保護 |
 | **🖥️ Native Windows Studio UI** | ダークスタジオテーマのネイティブ GUI（リリース版はコンソール非表示）。普段使うコア操作を常時表示し、オプション FX は折りたたみラックに集約 |
 

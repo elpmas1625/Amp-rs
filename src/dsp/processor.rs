@@ -517,6 +517,9 @@ impl Processor {
                     self.swap_fade_remaining = SWAP_FADE_SAMPLES;
                 }
             }
+            DspCommand::Recorder(_) => {
+                // Handled by RecorderAudioEngine in the audio output callback.
+            }
         }
     }
 

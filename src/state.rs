@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use atomic_float::AtomicF32;
 use ringbuf::traits::{Consumer, Producer, Split};
@@ -8,6 +9,9 @@ use crate::dsp::effects::{DelayParams, EqParams, MAX_DELAY_MS, NoiseGateParams, 
 use crate::dsp::processor::{
     CabStage, DspParams, MAX_PEDAL_SLOTS, NamStage, PedalSlotParams, PedalStage,
 };
+use crate::recorder::engine::{RecorderCommand, RecorderRtParams};
+use crate::recorder::metronome::{MetronomeParams, sanitize_bpm};
+use crate::recorder::{PlaybackTrack, RecordingState, TimeSignature};
 
 /// Default capacity of the lock-free model swap command and trash ring buffers.
 pub const DSP_QUEUE_CAPACITY: usize = 32;
@@ -28,6 +32,8 @@ pub enum DspCommand {
     },
     /// Swap two pre-amp pedal/effector slots in-place without allocating.
     SwapPedals(usize, usize),
+    /// Lock-free recording, playback, or metronome transport command.
+    Recorder(RecorderCommand),
 }
 
 /// Old DSP stages returned from the audio thread to the UI/main thread for safe deallocation.
@@ -38,6 +44,7 @@ pub enum DspTrash {
     Nam(Box<NamStage>),
     Cab(Box<CabStage>),
     Pedal(Box<PedalStage>),
+    PlaybackTrack(Arc<PlaybackTrack>),
 }
 
 /// UI/main-thread endpoints of the lock-free model swap queues.
@@ -158,6 +165,30 @@ pub struct SharedState {
 
     tuner_enabled: AtomicBool,
 
+    // --- Recorder, Playback & Metronome parameters (written by UI, read by audio thread) ---
+    metronome_enabled: AtomicBool,
+    metronome_bpm: AtomicF32,
+    metronome_beats_per_bar: AtomicU8,
+    metronome_beat_unit: AtomicU8,
+    metronome_volume: AtomicF32,
+    metronome_sync_to_track: AtomicBool,
+    playback_volume: AtomicF32,
+    playback_muted: AtomicBool,
+    playback_loop: AtomicBool,
+
+    // --- Recorder, Playback & Metronome telemetry (written by audio thread, read by UI) ---
+    recording_state: AtomicU8,
+    count_in_beats_remaining: AtomicU32,
+    recorded_samples: AtomicU64,
+    recording_peak: AtomicF32,
+    recording_dropped_samples: AtomicU64,
+    playback_playing: AtomicBool,
+    playback_position_samples: AtomicU64,
+    playback_total_samples: AtomicU64,
+    playback_peak: AtomicF32,
+    metronome_current_beat: AtomicU32,
+    metronome_beat_counter: AtomicU64,
+
     // --- Audio stream counters & meters (written by audio thread, read by UI/monitor) ---
     /// Number of input callbacks executed.
     pub input_callbacks: AtomicU64,
@@ -218,6 +249,26 @@ impl SharedState {
             reverb_damping: AtomicF32::new(0.5),
             reverb_mix: AtomicF32::new(0.2),
             tuner_enabled: AtomicBool::new(false),
+            metronome_enabled: AtomicBool::new(false),
+            metronome_bpm: AtomicF32::new(120.0),
+            metronome_beats_per_bar: AtomicU8::new(4),
+            metronome_beat_unit: AtomicU8::new(4),
+            metronome_volume: AtomicF32::new(0.65),
+            metronome_sync_to_track: AtomicBool::new(true),
+            playback_volume: AtomicF32::new(0.85),
+            playback_muted: AtomicBool::new(false),
+            playback_loop: AtomicBool::new(false),
+            recording_state: AtomicU8::new(RecordingState::Idle as u8),
+            count_in_beats_remaining: AtomicU32::new(0),
+            recorded_samples: AtomicU64::new(0),
+            recording_peak: AtomicF32::new(0.0),
+            recording_dropped_samples: AtomicU64::new(0),
+            playback_playing: AtomicBool::new(false),
+            playback_position_samples: AtomicU64::new(0),
+            playback_total_samples: AtomicU64::new(0),
+            playback_peak: AtomicF32::new(0.0),
+            metronome_current_beat: AtomicU32::new(1),
+            metronome_beat_counter: AtomicU64::new(0),
             input_callbacks: AtomicU64::new(0),
             output_callbacks: AtomicU64::new(0),
             ch1_peak: AtomicF32::new(0.0),
@@ -402,6 +453,181 @@ impl SharedState {
     #[inline]
     pub fn set_tuner_enabled(&self, enabled: bool) {
         self.tuner_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    // --- Recorder, Playback & Metronome ---
+    #[inline]
+    pub fn set_metronome_enabled(&self, enabled: bool) {
+        self.metronome_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_metronome_bpm(&self, bpm: f32) {
+        self.metronome_bpm
+            .store(sanitize_bpm(bpm), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_metronome_time_signature(&self, ts: TimeSignature) {
+        let s = ts.sanitized();
+        self.metronome_beats_per_bar
+            .store(s.beats_per_bar, Ordering::Relaxed);
+        self.metronome_beat_unit
+            .store(s.beat_unit, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_metronome_volume(&self, vol: f32) {
+        self.metronome_volume
+            .store(vol.clamp(0.0, 1.5), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_metronome_sync_to_track(&self, sync: bool) {
+        self.metronome_sync_to_track.store(sync, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_playback_volume(&self, vol: f32) {
+        self.playback_volume
+            .store(vol.clamp(0.0, 1.5), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_playback_muted(&self, muted: bool) {
+        self.playback_muted.store(muted, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_playback_loop(&self, enabled: bool) {
+        self.playback_loop.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn read_recorder_params(&self) -> RecorderRtParams {
+        RecorderRtParams {
+            metronome: MetronomeParams {
+                enabled: self.metronome_enabled.load(Ordering::Relaxed),
+                bpm: self.metronome_bpm.load(Ordering::Relaxed),
+                time_signature: TimeSignature {
+                    beats_per_bar: self.metronome_beats_per_bar.load(Ordering::Relaxed),
+                    beat_unit: self.metronome_beat_unit.load(Ordering::Relaxed),
+                }
+                .sanitized(),
+                volume: self.metronome_volume.load(Ordering::Relaxed),
+            },
+            playback_volume: self.playback_volume.load(Ordering::Relaxed),
+            playback_muted: self.playback_muted.load(Ordering::Relaxed),
+            playback_loop: self.playback_loop.load(Ordering::Relaxed),
+            metronome_sync_to_track: self.metronome_sync_to_track.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    pub fn recording_state(&self) -> RecordingState {
+        RecordingState::from_u8(self.recording_state.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn set_recording_state(&self, state: RecordingState) {
+        self.recording_state.store(state as u8, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn count_in_beats_remaining(&self) -> u32 {
+        self.count_in_beats_remaining.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_count_in_beats_remaining(&self, beats: u32) {
+        self.count_in_beats_remaining
+            .store(beats, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn recorded_samples(&self) -> u64 {
+        self.recorded_samples.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_recorded_samples(&self, samples: u64) {
+        self.recorded_samples.store(samples, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn update_recording_peak(&self, peak: f32) {
+        update_atomic_peak(&self.recording_peak, peak);
+    }
+
+    #[inline]
+    pub fn take_recording_peak(&self) -> f32 {
+        self.recording_peak.swap(0.0, Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn record_recording_dropped(&self, count: u64) {
+        self.recording_dropped_samples
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn recording_dropped_samples(&self) -> u64 {
+        self.recording_dropped_samples.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn reset_recording_dropped(&self) {
+        self.recording_dropped_samples.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn playback_playing(&self) -> bool {
+        self.playback_playing.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_playback_playing(&self, playing: bool) {
+        self.playback_playing.store(playing, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn playback_position_samples(&self) -> u64 {
+        self.playback_position_samples.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_playback_position_samples(&self, pos: u64) {
+        self.playback_position_samples.store(pos, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_playback_total_samples(&self, total: u64) {
+        self.playback_total_samples.store(total, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn update_playback_peak(&self, peak: f32) {
+        update_atomic_peak(&self.playback_peak, peak);
+    }
+
+    #[inline]
+    pub fn take_playback_peak(&self) -> f32 {
+        self.playback_peak.swap(0.0, Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn record_metronome_beat(&self, beat_in_bar: u32) {
+        self.metronome_current_beat
+            .store(beat_in_bar, Ordering::Relaxed);
+        self.metronome_beat_counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn metronome_beat_state(&self) -> (u32, u64) {
+        (
+            self.metronome_current_beat.load(Ordering::Relaxed),
+            self.metronome_beat_counter.load(Ordering::Relaxed),
+        )
     }
 
     /// Reads a consistent snapshot of all real-time DSP parameters for one audio block.

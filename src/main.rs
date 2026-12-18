@@ -5,6 +5,7 @@ mod config;
 mod dsp;
 mod license;
 mod preset;
+mod recorder;
 mod state;
 mod ui;
 mod youtube;
@@ -638,6 +639,7 @@ fn resolve_gui_launch_config(
         initial_preset_name,
         ui: base.ui,
         youtube: base.youtube,
+        recorder: base.recorder,
         config_path,
         startup_warnings,
     }
