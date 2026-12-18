@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
@@ -10,6 +11,8 @@ use crate::license::{
     APP_DESCRIPTION, APP_LICENSE_ID, APP_NAME, APP_REPOSITORY, APP_VERSION, GPL_V3_TEXT,
     LICENSE_NOTICE, THIRD_PARTY_NOTICES,
 };
+use crate::recorder::metronome::{MAX_BPM, MIN_BPM};
+use crate::recorder::{RecordingState, TimeSignature, format_time_mmss_tenths};
 use crate::ui::app::{AmpApp, OptionalTab};
 use crate::ui::theme::{Palette, accent_button, rack_card, section_title, sub_card};
 use crate::ui::widgets::{
@@ -86,6 +89,12 @@ impl AmpApp {
                         // --- YOUTUBE PRACTICE SESSION (Collapsible) ---
                         if self.show_youtube_panel {
                             self.render_youtube_practice_panel(ui);
+                            ui.add_space(10.0);
+                        }
+
+                        // --- GUITAR RECORDER & METRONOME (Collapsible) ---
+                        if self.show_recorder_panel {
+                            self.render_recorder_panel(ui);
                             ui.add_space(10.0);
                         }
 
@@ -174,6 +183,41 @@ impl AmpApp {
                             if self.show_io_settings {
                                 self.refresh_device_lists();
                             }
+                        }
+
+                        // Recorder & Metronome toggle
+                        let rec_state = self.state.recording_state();
+                        let track_playing = self.state.playback_playing();
+                        let rec_label = if rec_state == RecordingState::Recording {
+                            "REC ●"
+                        } else if rec_state == RecordingState::CountIn {
+                            "COUNT-IN"
+                        } else if self.show_recorder_panel {
+                            "Rec / Metro ▲"
+                        } else if track_playing {
+                            "Rec / Metro ▶"
+                        } else {
+                            "Rec / Metro ▼"
+                        };
+                        let rec_btn = if rec_state == RecordingState::Recording {
+                            accent_button(rec_label, Palette::LED_RED_BG, Palette::LED_RED)
+                        } else if rec_state == RecordingState::CountIn {
+                            accent_button(rec_label, Palette::LED_WARN_BG, Palette::LED_WARN)
+                        } else if self.show_recorder_panel {
+                            accent_button(rec_label, Palette::BG_CONTROL_ACTIVE, Color32::WHITE)
+                        } else if track_playing {
+                            accent_button(rec_label, Palette::ACCENT_CYAN_DIM, Color32::WHITE)
+                        } else {
+                            egui::Button::new(RichText::new(rec_label).size(12.0))
+                        };
+                        if ui
+                            .add(rec_btn)
+                            .on_hover_text(
+                                "Guitar-only Recorder, Playback & Sample-Accurate Metronome",
+                            )
+                            .clicked()
+                        {
+                            self.show_recorder_panel = !self.show_recorder_panel;
                         }
 
                         // YouTube Practice Session toggle
@@ -2844,6 +2888,589 @@ impl AmpApp {
             } else {
                 Palette::TEXT_MUTED
             }));
+        });
+    }
+
+    fn render_recorder_panel(&mut self, ui: &mut egui::Ui) {
+        let rec_state = self.state.recording_state();
+        let is_playing = self.state.playback_playing();
+        let border_accent = match rec_state {
+            RecordingState::Recording => Some(Palette::LED_RED),
+            RecordingState::CountIn => Some(Palette::LED_WARN),
+            RecordingState::Idle if is_playing => Some(Palette::ACCENT_CYAN),
+            RecordingState::Idle => Some(Palette::BORDER_STRONG),
+        };
+
+        rack_card(ui, border_accent, |ui| {
+            // Header Row
+            ui.horizontal(|ui| {
+                ui.label(section_title("RECORDER & METRONOME"));
+                ui.add_space(6.0);
+
+                match rec_state {
+                    RecordingState::Recording => {
+                        status_pill_led(
+                            ui,
+                            "RECORDING",
+                            Palette::LED_RED,
+                            Palette::LED_RED_BG,
+                            true,
+                        );
+                    }
+                    RecordingState::CountIn => {
+                        let rem = self.state.count_in_beats_remaining();
+                        status_pill_led(
+                            ui,
+                            &format!("COUNT-IN ({rem})"),
+                            Palette::LED_WARN,
+                            Palette::LED_WARN_BG,
+                            true,
+                        );
+                    }
+                    RecordingState::Idle if is_playing => {
+                        status_pill_led(
+                            ui,
+                            "PLAYING",
+                            Palette::ACCENT_CYAN,
+                            Palette::ACCENT_CYAN_DIM,
+                            true,
+                        );
+                    }
+                    RecordingState::Idle => {
+                        status_pill_led(
+                            ui,
+                            "IDLE",
+                            Palette::TEXT_MUTED,
+                            Palette::BG_SUBCARD,
+                            false,
+                        );
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Hide").clicked() {
+                        self.show_recorder_panel = false;
+                    }
+                    if ui
+                        .small_button("Recordings Folder")
+                        .on_hover_text("Open default folder where guitar .wav takes are saved")
+                        .clicked()
+                    {
+                        self.recorder_open_recordings_folder();
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // --- Sub-card 1: Sample-Accurate Metronome ---
+            sub_card(
+                ui,
+                if self.metronome_enabled || rec_state == RecordingState::CountIn {
+                    Palette::ACCENT_AMBER_DIM
+                } else {
+                    Palette::BORDER
+                },
+                1.0,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut metro_on = self.metronome_enabled;
+                        if power_toggle(
+                            ui,
+                            &mut metro_on,
+                            "METRO ON",
+                            "METRO OFF",
+                            Palette::ACCENT_AMBER,
+                        ) {
+                            self.metronome_enabled = metro_on;
+                            self.state.set_metronome_enabled(metro_on);
+                        }
+
+                        // Visual Beat LEDs (1..=beats_per_bar)
+                        let flash_active = self
+                            .metronome_beat_flash_at
+                            .is_some_and(|t| Instant::now().duration_since(t) < Duration::from_millis(140))
+                            && (self.metronome_enabled || rec_state != RecordingState::Idle);
+                        let beats = self.metronome_time_sig.sanitized().beats_per_bar as u32;
+                        ui.add_space(4.0);
+                        for b in 1..=beats {
+                            let lit = flash_active && self.metronome_current_beat == b;
+                            let color = if b == 1 {
+                                Palette::ACCENT_AMBER
+                            } else {
+                                Palette::ACCENT_CYAN
+                            };
+                            led_indicator(ui, color, lit, 4.0);
+                        }
+
+                        ui.separator();
+
+                        // BPM controls
+                        ui.label(RichText::new("BPM").size(11.0).color(Palette::TEXT_MUTED));
+                        if ui.small_button("-").clicked() {
+                            self.metronome_bpm = (self.metronome_bpm - 1.0).clamp(MIN_BPM, MAX_BPM);
+                            self.state.set_metronome_bpm(self.metronome_bpm);
+                        }
+                        let mut bpm = self.metronome_bpm;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut bpm)
+                                    .range(MIN_BPM..=MAX_BPM)
+                                    .speed(0.5)
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            self.metronome_bpm = bpm;
+                            self.state.set_metronome_bpm(bpm);
+                        }
+                        if ui.small_button("+").clicked() {
+                            self.metronome_bpm = (self.metronome_bpm + 1.0).clamp(MIN_BPM, MAX_BPM);
+                            self.state.set_metronome_bpm(self.metronome_bpm);
+                        }
+                        if ui
+                            .small_button("Tap")
+                            .on_hover_text("Tap repeatedly to set BPM")
+                            .clicked()
+                        {
+                            self.recorder_tap_tempo();
+                        }
+
+                        // Time Signature selector
+                        egui::ComboBox::from_id_salt("metronome_time_sig")
+                            .selected_text(self.metronome_time_sig.label())
+                            .width(54.0)
+                            .show_ui(ui, |ui| {
+                                for &ts in TimeSignature::PRESETS {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.metronome_time_sig,
+                                            ts,
+                                            ts.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.state.set_metronome_time_signature(ts);
+                                    }
+                                }
+                            });
+
+                        // Count-in selector
+                        ui.label(
+                            RichText::new("Count-In")
+                                .size(11.0)
+                                .color(Palette::TEXT_MUTED),
+                        );
+                        let count_in_label = match self.metronome_count_in_bars {
+                            0 => "Off",
+                            1 => "1 Bar",
+                            _ => "2 Bars",
+                        };
+                        egui::ComboBox::from_id_salt("metronome_count_in")
+                            .selected_text(count_in_label)
+                            .width(64.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.metronome_count_in_bars, 0, "Off");
+                                ui.selectable_value(&mut self.metronome_count_in_bars, 1, "1 Bar");
+                                ui.selectable_value(&mut self.metronome_count_in_bars, 2, "2 Bars");
+                            });
+
+                        // Metronome Volume
+                        ui.label(RichText::new("Vol").size(11.0).color(Palette::TEXT_MUTED));
+                        let mut mvol = (self.metronome_volume * 100.0).round() as u32;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut mvol, 0..=150)
+                                    .suffix("%")
+                                    .show_value(true),
+                            )
+                            .changed()
+                        {
+                            self.metronome_volume = mvol as f32 / 100.0;
+                            self.state.set_metronome_volume(self.metronome_volume);
+                        }
+
+                        // Auto-sync BPM to loaded track metadata
+                        let mut sync_track = self.metronome_sync_to_track;
+                        if ui
+                            .checkbox(&mut sync_track, "Sync to Track BPM")
+                            .on_hover_text(
+                                "Automatically lock playback metronome BPM & time signature to the recorded track's metadata",
+                            )
+                            .changed()
+                        {
+                            self.metronome_sync_to_track = sync_track;
+                            self.state.set_metronome_sync_to_track(sync_track);
+                            if sync_track
+                                && let Some(ref track) = self.playback_track
+                            {
+                                if let Some(tbpm) = track.bpm() {
+                                    self.metronome_bpm = tbpm;
+                                    self.state.set_metronome_bpm(tbpm);
+                                }
+                                if let Some(tts) = track.time_signature() {
+                                    self.metronome_time_sig = tts;
+                                    self.state.set_metronome_time_signature(tts);
+                                }
+                            }
+                        }
+                    });
+                },
+            );
+
+            ui.add_space(6.0);
+
+            // --- Sub-card 2: Recording & Playback Track Controls ---
+            sub_card(ui, Palette::BORDER, 1.0, |ui| {
+                let sr = self.active_sample_rate().max(1);
+
+                // Row A: Guitar Recording Transport + Level
+                ui.horizontal(|ui| {
+                    let is_rec_active = rec_state != RecordingState::Idle;
+                    if is_rec_active {
+                        if ui
+                            .add(accent_button("■ Stop Rec", Palette::LED_RED_BG, Palette::LED_RED))
+                            .clicked()
+                        {
+                            self.recorder_stop_recording();
+                        }
+                    } else {
+                        let rec_enabled = self.host.is_some();
+                        if ui
+                            .add_enabled(
+                                rec_enabled,
+                                accent_button("● Record Guitar", Palette::LED_RED_BG, Color32::WHITE),
+                            )
+                            .on_hover_text(
+                                "Record post-DSP guitar output only (metronome, playback track, and YouTube audio are excluded)",
+                            )
+                            .clicked()
+                        {
+                            self.recorder_start_recording();
+                        }
+                    }
+
+                    let rec_secs = self.state.recorded_samples() as f64 / sr as f64;
+                    let rec_time_label = match rec_state {
+                        RecordingState::CountIn => {
+                            format!("Count-in: {} beat(s)...", self.state.count_in_beats_remaining())
+                        }
+                        RecordingState::Recording => format!("REC {}", format_time_mmss_tenths(rec_secs)),
+                        RecordingState::Idle => "Ready".to_string(),
+                    };
+                    ui.label(
+                        RichText::new(rec_time_label)
+                            .monospace()
+                            .strong()
+                            .size(12.0)
+                            .color(match rec_state {
+                                RecordingState::Recording => Palette::LED_RED,
+                                RecordingState::CountIn => Palette::LED_WARN,
+                                RecordingState::Idle => Palette::TEXT_MUTED,
+                            }),
+                    );
+
+                    ui.add_space(6.0);
+                    let meter_w = (ui.available_width() - 200.0).clamp(64.0, 180.0);
+                    let rec_level = self.recording_meter.display_linear.clamp(0.0, 1.0);
+                    let rec_bar_color = if self.recording_meter.clipped {
+                        Palette::LED_RED
+                    } else {
+                        Palette::LED_GREEN
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(rec_level)
+                            .desired_width(meter_w)
+                            .desired_height(10.0)
+                            .fill(rec_bar_color),
+                    );
+
+                    let dropped = self.state.recording_dropped_samples();
+                    if dropped > 0 {
+                        ui.label(
+                            RichText::new(format!("Dropped: {dropped} smp"))
+                                .size(10.5)
+                                .color(Palette::LED_WARN),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(self.playback_track.is_some(), egui::Button::new("Clear"))
+                            .clicked()
+                        {
+                            self.recorder_clear_track();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.playback_track.is_some(),
+                                egui::Button::new("Save As..."),
+                            )
+                            .clicked()
+                        {
+                            self.recorder_save_track_as();
+                        }
+                        if ui
+                            .add_enabled(!self.loading_track, egui::Button::new("Load WAV..."))
+                            .clicked()
+                        {
+                            self.recorder_pick_and_load_wav();
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Row B: Playback Track Info & Transport (Guitar 1 overdub monitoring)
+                let track_info = self.playback_track.as_ref().map(|t| {
+                    (
+                        t.display_name.clone(),
+                        t.source_path.as_ref().map(|p| p.display().to_string()),
+                        t.duration_secs(),
+                        t.sample_rate,
+                        t.bpm(),
+                        t.time_signature(),
+                    )
+                });
+
+                if let Some((name, source_path, dur_secs, track_sr, track_bpm, track_ts)) =
+                    track_info
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("TRACK (Guitar 1)")
+                                .strong()
+                                .size(10.5)
+                                .color(Palette::ACCENT_CYAN),
+                        );
+                        let name_resp = ui.label(
+                            RichText::new(&name)
+                                .strong()
+                                .size(11.5)
+                                .color(Palette::TEXT_PRIMARY),
+                        );
+                        if let Some(ref path_str) = source_path {
+                            name_resp.on_hover_text(path_str);
+                        }
+                        let meta_str = match (track_bpm, track_ts) {
+                            (Some(b), Some(ts)) => {
+                                format!("· {:.1} BPM ({}) · {} Hz", b, ts.label(), track_sr)
+                            }
+                            (Some(b), None) => format!("· {:.1} BPM · {} Hz", b, track_sr),
+                            _ => format!("· {} Hz (no BPM metadata)", track_sr),
+                        };
+                        ui.label(
+                            RichText::new(meta_str)
+                                .size(11.0)
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                    });
+
+                    ui.add_space(4.0);
+
+                    let pos_samples = self.state.playback_position_samples();
+                    let pos_secs = if track_sr > 0 {
+                        (pos_samples as f64 / track_sr as f64).min(dur_secs)
+                    } else {
+                        0.0
+                    };
+
+                    ui.horizontal(|ui| {
+                        if is_playing {
+                            if ui
+                                .add(accent_button(
+                                    "⏸ Pause",
+                                    Palette::ACCENT_CYAN_DIM,
+                                    Color32::WHITE,
+                                ))
+                                .clicked()
+                            {
+                                self.recorder_pause_track();
+                            }
+                        } else if ui
+                            .add_enabled(
+                                self.host.is_some(),
+                                accent_button("▶ Play", Palette::LED_GREEN_BG, Color32::WHITE),
+                            )
+                            .clicked()
+                        {
+                            self.recorder_play_track();
+                        }
+
+                        if ui.button("■ Stop").clicked() {
+                            self.recorder_stop_track();
+                        }
+
+                        // Loop toggle
+                        let loop_btn = if self.playback_loop {
+                            accent_button("Loop ON", Palette::ACCENT_CYAN_DIM, Color32::WHITE)
+                        } else {
+                            egui::Button::new("Loop")
+                        };
+                        if ui.add(loop_btn).clicked() {
+                            self.playback_loop = !self.playback_loop;
+                            self.state.set_playback_loop(self.playback_loop);
+                        }
+
+                        // Mute toggle
+                        let mute_btn = if self.playback_muted {
+                            accent_button("Muted", Palette::LED_WARN_BG, Palette::LED_WARN)
+                        } else {
+                            egui::Button::new("Mute")
+                        };
+                        if ui.add(mute_btn).clicked() {
+                            self.playback_muted = !self.playback_muted;
+                            self.state.set_playback_muted(self.playback_muted);
+                        }
+
+                        // Playback Volume slider
+                        ui.label(RichText::new("Vol").size(11.0).color(Palette::TEXT_MUTED));
+                        let mut pvol = (self.playback_volume * 100.0).round() as u32;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pvol, 0..=150)
+                                    .suffix("%")
+                                    .show_value(true),
+                            )
+                            .changed()
+                        {
+                            self.playback_volume = pvol as f32 / 100.0;
+                            self.state.set_playback_volume(self.playback_volume);
+                        }
+                    });
+
+                    // Seek bar
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let shown_pos = if self.playback_seek_dragging {
+                            self.playback_seek_preview
+                        } else {
+                            pos_secs
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                format_time_mmss_tenths(shown_pos),
+                                format_time_mmss_tenths(dur_secs)
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(Palette::TEXT_SECONDARY),
+                        );
+
+                        let mut slider_val = shown_pos;
+                        let max_t = dur_secs.max(0.1);
+                        let resp = ui.add_sized(
+                            Vec2::new((ui.available_width() - 90.0).max(120.0), 18.0),
+                            egui::Slider::new(&mut slider_val, 0.0..=max_t).show_value(false),
+                        );
+                        if resp.drag_started() {
+                            self.playback_seek_dragging = true;
+                            self.playback_seek_preview = slider_val;
+                        }
+                        if resp.dragged() {
+                            self.playback_seek_preview = slider_val;
+                        }
+                        if resp.drag_stopped() || (resp.changed() && !self.playback_seek_dragging) {
+                            self.playback_seek_dragging = false;
+                            self.recorder_seek_secs(slider_val);
+                        }
+
+                        let play_level = self.playback_meter.display_linear.clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(play_level)
+                                .desired_width(76.0)
+                                .desired_height(10.0)
+                                .fill(Palette::ACCENT_CYAN),
+                        );
+                    });
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "No track loaded — Click '● Record Guitar' or 'Load WAV...' to layer Guitar 1 with your live playing (Guitar 2).",
+                        )
+                        .size(11.5)
+                        .color(Palette::TEXT_MUTED),
+                    );
+                }
+
+                // Row C: YouTube Multi-Part Session Sync Controls
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("YOUTUBE SYNC")
+                            .strong()
+                            .size(10.5)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                    ui.checkbox(&mut self.youtube_sync_enabled, "Auto-sync Track with YouTube")
+                        .on_hover_text(
+                            "Automatically start/pause the recorded guitar track when YouTube starts/pauses",
+                        );
+
+                    ui.label(
+                        RichText::new("Offset")
+                            .size(11.0)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.youtube_sync_offset_ms)
+                            .range(-500..=500)
+                            .speed(2.0)
+                            .suffix(" ms"),
+                    )
+                    .on_hover_text(
+                        "Fine-tune playback start alignment relative to YouTube (+ skips track start, - delays track start)",
+                    );
+
+                    let has_yt = self.youtube_state.video_id.is_some();
+                    if ui
+                        .add_enabled(
+                            has_yt && self.playback_track.is_some() && self.host.is_some(),
+                            egui::Button::new("Sync Play (YT + Track)"),
+                        )
+                        .on_hover_text("Start YouTube video and recorded Guitar 1 track together")
+                        .clicked()
+                    {
+                        self.recorder_sync_play_with_youtube();
+                    }
+                    if ui
+                        .add_enabled(
+                            has_yt && rec_state == RecordingState::Idle && self.host.is_some(),
+                            egui::Button::new("Sync Rec (YT + Rec)"),
+                        )
+                        .on_hover_text(
+                            "Start YouTube video and guitar-only recording together (YouTube audio is NOT recorded)",
+                        )
+                        .clicked()
+                    {
+                        self.recorder_sync_record_with_youtube();
+                    }
+                });
+            });
+
+            if let Some(ref status) = self.recorder_status {
+                ui.add_space(4.0);
+                ui.label(RichText::new(status).size(11.0).color(Palette::LED_GREEN));
+            }
+            if let Some(ref err) = self.recorder_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).size(11.0).color(Palette::LED_RED));
+            }
+
+            // Compliance & Hardware Loopback Guidance (Required)
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Guitar-Only Capture: Only Amp-rs post-DSP guitar output is recorded — YouTube audio, Windows system audio, metronome clicks, and playback tracks are never recorded. On AG03/AG06 interfaces, set INPUT MIX to DRY CH 1-2G (LOOPBACK OFF) to prevent PC audio from entering your guitar input.",
+                )
+                .size(10.5)
+                .color(Palette::TEXT_MUTED),
+            );
         });
     }
 }

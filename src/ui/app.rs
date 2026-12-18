@@ -10,7 +10,9 @@ use tracing::{error, info, warn};
 use crate::audio::asio_host::{
     AsioConfig, AsioHost, OutputMode, list_asio_devices, list_wasapi_output_devices,
 };
-use crate::config::{APP_CONFIG_VERSION, AppConfig, AudioIoConfig, UiConfig, YoutubeConfig};
+use crate::config::{
+    APP_CONFIG_VERSION, AppConfig, AudioIoConfig, RecorderConfig, UiConfig, YoutubeConfig,
+};
 use crate::dsp::effects::{DelayParams, EqParams, NoiseGateParams, ReverbParams};
 use crate::dsp::processor::{
     CabIrSummary, CabStage, MAX_PEDAL_SLOTS, NamModelSummary, NamStage, PedalSlotParams,
@@ -18,6 +20,13 @@ use crate::dsp::processor::{
 };
 use crate::dsp::tuner::{GuitarTuner, TunerReading};
 use crate::preset::{PRESET_FORMAT_VERSION, PedalPresetSlot, Preset};
+use crate::recorder::engine::{RecorderCommand, RecordingWorkerEvent};
+use crate::recorder::metronome::sanitize_bpm;
+use crate::recorder::wav::{load_playback_track, save_wav_with_metadata};
+use crate::recorder::{
+    PlaybackTrack, RecordingMetadata, RecordingState, TimeSignature, default_recordings_dir,
+    generate_recording_path,
+};
 use crate::state::{DspCommand, SharedState};
 use crate::ui::theme::configure_visuals_and_fonts;
 use crate::youtube::session::{
@@ -47,6 +56,7 @@ pub struct GuiLaunchConfig {
     pub initial_preset_name: Option<String>,
     pub ui: UiConfig,
     pub youtube: YoutubeConfig,
+    pub recorder: RecorderConfig,
     pub config_path: Option<PathBuf>,
     pub startup_warnings: Vec<String>,
 }
@@ -65,6 +75,10 @@ enum LoadResult {
         slot: usize,
         path: PathBuf,
         outcome: anyhow::Result<(Box<PedalStage>, NamModelSummary)>,
+    },
+    PlaybackTrack {
+        path: PathBuf,
+        outcome: anyhow::Result<PlaybackTrack>,
     },
 }
 
@@ -244,6 +258,34 @@ pub struct AmpApp {
     youtube_host: Option<YoutubeWebViewHost>,
     youtube_bus: PracticeSessionBus,
     last_ab_loop_seek: Option<Instant>,
+    prev_youtube_lifecycle: PlayerLifecycleState,
+
+    // Guitar Recording, Playback & Metronome state
+    pub(super) show_recorder_panel: bool,
+    pub(super) metronome_enabled: bool,
+    pub(super) metronome_bpm: f32,
+    pub(super) metronome_time_sig: TimeSignature,
+    pub(super) metronome_volume: f32,
+    pub(super) metronome_count_in_bars: u8,
+    pub(super) metronome_sync_to_track: bool,
+    pub(super) metronome_current_beat: u32,
+    metronome_last_beat_counter: u64,
+    pub(super) metronome_beat_flash_at: Option<Instant>,
+    tap_tempo_times: Vec<Instant>,
+    pub(super) playback_track: Option<Arc<PlaybackTrack>>,
+    pub(super) playback_volume: f32,
+    pub(super) playback_muted: bool,
+    pub(super) playback_loop: bool,
+    pub(super) playback_seek_dragging: bool,
+    pub(super) playback_seek_preview: f64,
+    pub(super) recording_meter: MeterState,
+    pub(super) playback_meter: MeterState,
+    pub(super) recordings_dir: Option<PathBuf>,
+    pub(super) recorder_status: Option<String>,
+    pub(super) recorder_error: Option<String>,
+    pub(super) loading_track: bool,
+    pub(super) youtube_sync_enabled: bool,
+    pub(super) youtube_sync_offset_ms: i32,
 
     // Persistent config auto-save & startup fallback notices
     config_path: Option<PathBuf>,
@@ -432,6 +474,35 @@ impl AmpApp {
             youtube_host: None,
             youtube_bus,
             last_ab_loop_seek: None,
+            prev_youtube_lifecycle: PlayerLifecycleState::Closed,
+            show_recorder_panel: launch.ui.show_recorder_panel,
+            metronome_enabled: false,
+            metronome_bpm: sanitize_bpm(launch.recorder.bpm),
+            metronome_time_sig: launch.recorder.time_signature.sanitized(),
+            metronome_volume: launch.recorder.metronome_volume.clamp(0.0, 1.5),
+            metronome_count_in_bars: launch.recorder.count_in_bars.min(2),
+            metronome_sync_to_track: launch.recorder.metronome_sync_to_track,
+            metronome_current_beat: 1,
+            metronome_last_beat_counter: 0,
+            metronome_beat_flash_at: None,
+            tap_tempo_times: Vec::new(),
+            playback_track: None,
+            playback_volume: launch.recorder.playback_volume.clamp(0.0, 1.5),
+            playback_muted: false,
+            playback_loop: launch.recorder.playback_loop,
+            playback_seek_dragging: false,
+            playback_seek_preview: 0.0,
+            recording_meter: MeterState::new(0.95),
+            playback_meter: MeterState::new(0.95),
+            recordings_dir: launch
+                .recorder
+                .recordings_dir
+                .or_else(default_recordings_dir),
+            recorder_status: None,
+            recorder_error: None,
+            loading_track: false,
+            youtube_sync_enabled: launch.recorder.youtube_sync_enabled,
+            youtube_sync_offset_ms: launch.recorder.youtube_sync_offset_ms.clamp(-500, 500),
             config_path: launch.config_path,
             window_size: launch.ui.sanitized_window_size(),
             last_saved_config: AppConfig::default(),
@@ -494,6 +565,7 @@ impl AmpApp {
                 show_pedal_library: Some(self.show_pedal_library),
                 show_optional_fx: self.show_optional_fx,
                 show_youtube_panel: self.show_youtube_panel,
+                show_recorder_panel: self.show_recorder_panel,
             },
             youtube: YoutubeConfig {
                 last_url: if self.youtube_url_input.trim().is_empty() {
@@ -505,6 +577,18 @@ impl AmpApp {
                 bookmarks: self.youtube_bookmarks.clone(),
                 playback_rate: self.youtube_state.playback_rate,
                 volume: self.youtube_state.volume,
+            },
+            recorder: RecorderConfig {
+                bpm: self.metronome_bpm,
+                time_signature: self.metronome_time_sig,
+                metronome_volume: self.metronome_volume,
+                count_in_bars: self.metronome_count_in_bars,
+                metronome_sync_to_track: self.metronome_sync_to_track,
+                playback_volume: self.playback_volume,
+                playback_loop: self.playback_loop,
+                youtube_sync_enabled: self.youtube_sync_enabled,
+                youtube_sync_offset_ms: self.youtube_sync_offset_ms,
+                recordings_dir: self.recordings_dir.clone(),
             },
         }
     }
@@ -603,6 +687,17 @@ impl AmpApp {
         self.state.set_reverb_mix(self.reverb.mix);
 
         self.state.set_tuner_enabled(self.show_tuner);
+
+        self.state.set_metronome_enabled(self.metronome_enabled);
+        self.state.set_metronome_bpm(self.metronome_bpm);
+        self.state
+            .set_metronome_time_signature(self.metronome_time_sig);
+        self.state.set_metronome_volume(self.metronome_volume);
+        self.state
+            .set_metronome_sync_to_track(self.metronome_sync_to_track);
+        self.state.set_playback_volume(self.playback_volume);
+        self.state.set_playback_muted(self.playback_muted);
+        self.state.set_playback_loop(self.playback_loop);
     }
 
     fn build_current_preset(&self) -> Preset {
@@ -795,13 +890,20 @@ impl AmpApp {
     }
 
     pub(super) fn stop_audio_engine(&mut self) {
+        if self.state.recording_state() != RecordingState::Idle {
+            self.recorder_stop_recording();
+        }
         if let Some(mut host) = self.host.take() {
             host.drain_dsp_trash();
             drop(host);
             info!("Audio engine stopped from GUI");
         }
+        self.state.set_recording_state(RecordingState::Idle);
+        self.state.set_playback_playing(false);
         self.input_meter.reset();
         self.output_meter.reset();
+        self.recording_meter.reset();
+        self.playback_meter.reset();
     }
 
     pub(super) fn start_audio_engine(&mut self) {
@@ -810,10 +912,14 @@ impl AmpApp {
         self.audio_error = None;
 
         match AsioHost::start(&self.asio_config, &self.dsp_config, Arc::clone(&self.state)) {
-            Ok(host) => {
+            Ok(mut host) => {
                 self.pedal_summaries = host.info.dsp_summary.pedals.clone();
                 self.nam_summary = host.info.dsp_summary.nam_model.clone();
                 self.cab_summary = host.info.dsp_summary.cab_ir.clone();
+                if let Some(ref track) = self.playback_track {
+                    let _ = host
+                        .send_recorder_command(RecorderCommand::LoadTrack(Some(Arc::clone(track))));
+                }
                 self.host = Some(host);
                 self.load_error = None;
             }
@@ -1174,6 +1280,26 @@ impl AmpApp {
                         }
                     }
                 }
+                LoadResult::PlaybackTrack { path, outcome } => {
+                    self.loading_track = false;
+                    match outcome {
+                        Ok(track) => {
+                            let arc_track = Arc::new(track);
+                            self.set_loaded_playback_track(arc_track);
+                            self.recorder_status = Some(format!(
+                                "Loaded '{}'",
+                                path.file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.display().to_string())
+                            ));
+                            self.recorder_error = None;
+                        }
+                        Err(err) => {
+                            error!(error = %err, "Failed to load WAV playback track");
+                            self.recorder_error = Some(format!("WAV load failed: {err:#}"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1190,6 +1316,10 @@ impl AmpApp {
 
         self.input_meter.update(snap.selected_in_peak, dt, now);
         self.output_meter.update(snap.output_peak, dt, now);
+        self.recording_meter
+            .update(self.state.take_recording_peak(), dt, now);
+        self.playback_meter
+            .update(self.state.take_playback_peak(), dt, now);
 
         self.telemetry.overruns = snap.overruns;
         self.telemetry.underruns = snap.underruns;
@@ -1563,6 +1693,337 @@ impl AmpApp {
 
         // 3. Publish latest playback state snapshot to any observers.
         self.youtube_bus.publish_snapshot(&self.youtube_state);
+
+        // 4. Optional YouTube <-> Track playback synchronization.
+        let new_lifecycle = self.youtube_state.lifecycle;
+        if self.youtube_sync_enabled && new_lifecycle != self.prev_youtube_lifecycle {
+            if new_lifecycle == PlayerLifecycleState::Playing
+                && self.playback_track.is_some()
+                && !self.state.playback_playing()
+                && self.state.recording_state() == RecordingState::Idle
+            {
+                self.recorder_play_with_sync_offset();
+            } else if matches!(
+                new_lifecycle,
+                PlayerLifecycleState::Paused | PlayerLifecycleState::Ended
+            ) && self.state.playback_playing()
+            {
+                self.recorder_pause_track();
+            }
+        }
+        self.prev_youtube_lifecycle = new_lifecycle;
+    }
+
+    // -------------------------------------------------------------------------
+    // Guitar Recording, Playback & Metronome Controller
+    // -------------------------------------------------------------------------
+
+    pub(super) fn recorder_start_recording(&mut self) {
+        let Some(ref mut host) = self.host else {
+            self.recorder_error = Some("Start the audio engine before recording.".to_string());
+            return;
+        };
+
+        let dir = self
+            .recordings_dir
+            .clone()
+            .or_else(default_recordings_dir)
+            .unwrap_or_else(|| PathBuf::from("recordings"));
+        let wav_path = generate_recording_path(&dir);
+        let sample_rate = host.info.output_sample_rate;
+        let metadata = RecordingMetadata {
+            bpm: sanitize_bpm(self.metronome_bpm),
+            time_signature: self.metronome_time_sig.sanitized(),
+            sample_rate,
+            total_samples: 0,
+            youtube_video_id: self.youtube_state.video_id.clone(),
+            youtube_sync_offset_ms: self.youtube_sync_offset_ms,
+            ..Default::default()
+        };
+
+        self.state.reset_recording_dropped();
+        self.recorder_error = None;
+        self.recorder_status = Some(format!(
+            "Recording to '{}'...",
+            wav_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| wav_path.display().to_string())
+        ));
+
+        host.start_recording_worker(wav_path, metadata);
+        if host
+            .send_recorder_command(RecorderCommand::StartRecording {
+                bpm: self.metronome_bpm,
+                time_signature: self.metronome_time_sig,
+                count_in_bars: self.metronome_count_in_bars,
+            })
+            .is_err()
+        {
+            host.stop_recording_worker();
+            self.recorder_error = Some("Audio command queue is busy; try again.".to_string());
+        }
+    }
+
+    pub(super) fn recorder_stop_recording(&mut self) {
+        if let Some(ref mut host) = self.host {
+            let _ = host.send_recorder_command(RecorderCommand::StopRecording);
+            host.stop_recording_worker();
+        }
+    }
+
+    pub(super) fn set_loaded_playback_track(&mut self, track: Arc<PlaybackTrack>) {
+        // Automatically adopt the track's recorded BPM and time signature when sync is enabled.
+        if self.metronome_sync_to_track {
+            if let Some(bpm) = track.bpm() {
+                self.metronome_bpm = sanitize_bpm(bpm);
+                self.state.set_metronome_bpm(self.metronome_bpm);
+            }
+            if let Some(ts) = track.time_signature() {
+                self.metronome_time_sig = ts.sanitized();
+                self.state
+                    .set_metronome_time_signature(self.metronome_time_sig);
+            }
+        }
+
+        if let Some(ref mut host) = self.host {
+            let _ =
+                host.send_recorder_command(RecorderCommand::LoadTrack(Some(Arc::clone(&track))));
+        } else {
+            self.state
+                .set_playback_total_samples(track.samples.len() as u64);
+            self.state.set_playback_position_samples(0);
+            self.state.set_playback_playing(false);
+        }
+        self.playback_track = Some(track);
+    }
+
+    pub(super) fn recorder_clear_track(&mut self) {
+        self.playback_track = None;
+        self.recorder_status = None;
+        self.recorder_error = None;
+        if let Some(ref mut host) = self.host {
+            let _ = host.send_recorder_command(RecorderCommand::LoadTrack(None));
+        } else {
+            self.state.set_playback_playing(false);
+            self.state.set_playback_position_samples(0);
+            self.state.set_playback_total_samples(0);
+        }
+    }
+
+    pub(super) fn recorder_play_track(&mut self) {
+        if self.playback_track.is_none() {
+            return;
+        }
+        if let Some(ref mut host) = self.host {
+            let _ = host.send_recorder_command(RecorderCommand::PlayTrack);
+        } else {
+            self.recorder_error =
+                Some("Start the audio engine to play back recordings.".to_string());
+        }
+    }
+
+    pub(super) fn recorder_play_with_sync_offset(&mut self) {
+        if self.playback_track.is_none() {
+            return;
+        }
+        let sr = self.active_sample_rate() as f64;
+        let offset_samples = ((self.youtube_sync_offset_ms as f64 / 1000.0) * sr).round() as isize;
+        if let Some(ref mut host) = self.host {
+            let _ =
+                host.send_recorder_command(RecorderCommand::StartSyncedPlayback { offset_samples });
+        }
+    }
+
+    pub(super) fn recorder_pause_track(&mut self) {
+        if let Some(ref mut host) = self.host {
+            let _ = host.send_recorder_command(RecorderCommand::PauseTrack);
+        }
+    }
+
+    pub(super) fn recorder_stop_track(&mut self) {
+        if let Some(ref mut host) = self.host {
+            let _ = host.send_recorder_command(RecorderCommand::StopTrack);
+        }
+    }
+
+    pub(super) fn recorder_seek_secs(&mut self, secs: f64) {
+        let sr = self
+            .playback_track
+            .as_ref()
+            .map(|t| t.sample_rate)
+            .unwrap_or_else(|| self.active_sample_rate());
+        let sample_pos = (secs.max(0.0) * sr as f64).round() as usize;
+        if let Some(ref mut host) = self.host {
+            let _ = host.send_recorder_command(RecorderCommand::SeekTrack(sample_pos));
+        }
+    }
+
+    pub(super) fn recorder_sync_play_with_youtube(&mut self) {
+        if self.youtube_state.video_id.is_some() {
+            self.youtube_dispatch(PracticeTransportCommand::Play);
+            self.prev_youtube_lifecycle = PlayerLifecycleState::Playing;
+        }
+        self.recorder_play_with_sync_offset();
+    }
+
+    pub(super) fn recorder_sync_record_with_youtube(&mut self) {
+        if self.youtube_state.video_id.is_some() {
+            self.youtube_dispatch(PracticeTransportCommand::Play);
+            self.prev_youtube_lifecycle = PlayerLifecycleState::Playing;
+        }
+        self.recorder_start_recording();
+    }
+
+    pub(super) fn recorder_tap_tempo(&mut self) {
+        let now = Instant::now();
+        if let Some(&last) = self.tap_tempo_times.last()
+            && now.duration_since(last) > Duration::from_secs(2)
+        {
+            self.tap_tempo_times.clear();
+        }
+        self.tap_tempo_times.push(now);
+        if self.tap_tempo_times.len() > 6 {
+            self.tap_tempo_times.remove(0);
+        }
+        if self.tap_tempo_times.len() >= 2 {
+            let total = self
+                .tap_tempo_times
+                .last()
+                .unwrap()
+                .duration_since(*self.tap_tempo_times.first().unwrap())
+                .as_secs_f64();
+            let intervals = (self.tap_tempo_times.len() - 1) as f64;
+            if total > 0.05 {
+                let bpm = sanitize_bpm(((60.0 * intervals) / total) as f32);
+                self.metronome_bpm = (bpm * 2.0).round() / 2.0;
+                self.state.set_metronome_bpm(self.metronome_bpm);
+            }
+        }
+    }
+
+    pub(super) fn recorder_pick_and_load_wav(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Load Recorded Guitar Track (.wav)")
+            .add_filter("WAV Audio", &["wav", "WAV"]);
+
+        if let Some(dir) = self
+            .recordings_dir
+            .as_ref()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .or_else(Self::initial_asset_dir)
+        {
+            dialog = dialog.set_directory(dir);
+        }
+
+        let Some(path) = dialog.pick_file() else {
+            return;
+        };
+
+        self.loading_track = true;
+        self.recorder_error = None;
+        let target_sr = self.active_sample_rate();
+        let tx = self.load_tx.clone();
+        std::thread::spawn(move || {
+            let outcome = load_playback_track(&path, target_sr);
+            let _ = tx.send(LoadResult::PlaybackTrack { path, outcome });
+        });
+    }
+
+    pub(super) fn recorder_save_track_as(&mut self) {
+        let Some(ref track) = self.playback_track else {
+            return;
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save Guitar Recording (.wav)")
+            .add_filter("WAV Audio", &["wav"])
+            .set_file_name(&track.display_name);
+
+        if let Some(dir) = self.recordings_dir.as_ref().filter(|p| p.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+
+        let Some(mut path) = dialog.save_file() else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("wav");
+        }
+
+        let meta = track.metadata.clone().unwrap_or_else(|| RecordingMetadata {
+            bpm: self.metronome_bpm,
+            time_signature: self.metronome_time_sig,
+            sample_rate: track.sample_rate,
+            total_samples: track.samples.len(),
+            ..Default::default()
+        });
+
+        match save_wav_with_metadata(&path, &track.samples, track.sample_rate, Some(&meta)) {
+            Ok(()) => {
+                self.recorder_status = Some(format!(
+                    "Saved '{}'",
+                    path.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string())
+                ));
+                self.recorder_error = None;
+            }
+            Err(err) => {
+                error!(error = %err, "Failed to save WAV recording");
+                self.recorder_error = Some(format!("Save failed: {err:#}"));
+            }
+        }
+    }
+
+    pub(super) fn recorder_open_recordings_folder(&mut self) {
+        let Some(dir) = self.recordings_dir.clone().or_else(default_recordings_dir) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+        }
+    }
+
+    fn poll_recorder_events(&mut self) {
+        let (beat, counter) = self.state.metronome_beat_state();
+        if counter != self.metronome_last_beat_counter {
+            self.metronome_last_beat_counter = counter;
+            self.metronome_current_beat = beat;
+            self.metronome_beat_flash_at = Some(Instant::now());
+        }
+
+        let events = self
+            .host
+            .as_ref()
+            .map(AsioHost::drain_recording_events)
+            .unwrap_or_default();
+
+        for ev in events {
+            match ev {
+                RecordingWorkerEvent::Completed { wav_path, track } => {
+                    let dur = track.duration_secs();
+                    let bpm_info = track
+                        .bpm()
+                        .map(|b| format!(" · {b:.0} BPM"))
+                        .unwrap_or_default();
+                    self.set_loaded_playback_track(track);
+                    self.recorder_status = Some(format!(
+                        "Recorded '{}' ({dur:.1}s{bpm_info})",
+                        wav_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| wav_path.display().to_string())
+                    ));
+                    self.recorder_error = None;
+                }
+                RecordingWorkerEvent::Error(msg) => {
+                    self.recorder_error = Some(msg);
+                }
+            }
+        }
     }
 }
 
@@ -1578,6 +2039,9 @@ impl eframe::App for AmpApp {
 
         // 2b. Poll YouTube Practice Player WebView2 events & external session commands.
         self.poll_youtube_events();
+
+        // 2c. Poll Recording worker completions & metronome beat flashes.
+        self.poll_recorder_events();
 
         // 3. Update level meters, smoothed DSP CPU telemetry, and optional tuner.
         self.update_meters_and_telemetry();
@@ -1596,6 +2060,7 @@ impl eframe::App for AmpApp {
         if self.host.is_some()
             || self.loading_nam
             || self.loading_cab
+            || self.loading_track
             || self.loading_pedals.iter().any(|&l| l)
         {
             ctx.request_repaint_after(Duration::from_millis(16));
