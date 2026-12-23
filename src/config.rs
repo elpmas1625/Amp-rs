@@ -80,6 +80,8 @@ pub struct UiConfig {
     pub tuner_view: TunerView,
     /// Tuning used to place detected pitches on the fretboard.
     pub tuner_tuning: TuningPreset,
+    /// Fret of the capo (0 = none).
+    pub tuner_capo: u8,
     pub show_io_settings: bool,
     pub show_pedal_library: Option<bool>,
     pub show_optional_fx: bool,
@@ -309,6 +311,7 @@ mod tests {
         orig.ui.show_tuner = true;
         orig.ui.tuner_view = TunerView::Fretboard;
         orig.ui.tuner_tuning = TuningPreset::HalfStepDown;
+        orig.ui.tuner_capo = 3;
         orig.ui.show_io_settings = true;
         orig.ui.show_pedal_library = Some(false);
         orig.ui.show_optional_fx = true;
@@ -350,6 +353,7 @@ mod tests {
         assert!(!parsed.ui.show_tuner);
         assert_eq!(parsed.ui.tuner_view, TunerView::Needle);
         assert_eq!(parsed.ui.tuner_tuning, TuningPreset::Standard);
+        assert_eq!(parsed.ui.tuner_capo, 0);
         assert!(!parsed.ui.show_optional_fx);
     }
 

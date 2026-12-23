@@ -15,7 +15,7 @@ use crate::config::{
     YoutubeConfig,
 };
 use crate::dsp::effects::{DelayParams, EqParams, NoiseGateParams, ReverbParams};
-use crate::dsp::note_detector::{NoteDetector, TuningPreset};
+use crate::dsp::note_detector::{MAX_CAPO, NoteDetector, TuningPreset};
 use crate::dsp::processor::{
     CabIrSummary, CabStage, MAX_PEDAL_SLOTS, NamModelSummary, NamStage, PedalSlotParams,
     PedalStage, ProcessorConfig, build_cab_stage, build_nam_stage, build_pedal_stage,
@@ -212,6 +212,7 @@ pub struct AmpApp {
     /// Needle or fretboard; only the analyzer of the active view runs.
     pub(super) tuner_view: TunerView,
     pub(super) tuner_tuning: TuningPreset,
+    pub(super) tuner_capo: u8,
     pub(super) note_detector: NoteDetector,
 
     // Phase 4 Preset state
@@ -445,6 +446,7 @@ impl AmpApp {
             last_tuner_reading_time: None,
             tuner_view: launch.ui.tuner_view,
             tuner_tuning: launch.ui.tuner_tuning,
+            tuner_capo: launch.ui.tuner_capo.min(MAX_CAPO),
             note_detector: NoteDetector::new(),
             active_preset_name: launch.initial_preset_name,
             preset_status: None,
@@ -572,6 +574,7 @@ impl AmpApp {
                 show_tuner: self.show_tuner,
                 tuner_view: self.tuner_view,
                 tuner_tuning: self.tuner_tuning,
+                tuner_capo: self.tuner_capo,
                 show_io_settings: self.show_io_settings,
                 show_pedal_library: Some(self.show_pedal_library),
                 show_optional_fx: self.show_optional_fx,
@@ -659,6 +662,7 @@ impl AmpApp {
         self.show_tuner = false;
         self.tuner_view = TunerView::default();
         self.tuner_tuning = TuningPreset::default();
+        self.tuner_capo = 0;
         self.show_optional_fx = false;
         self.state.set_tuner_enabled(false);
         self.clear_tuner();

@@ -4,12 +4,16 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 
-use crate::dsp::note_detector::{MAX_FRET, PlayedSound, TuningPreset, fret_candidates, midi_name};
+use crate::dsp::note_detector::{
+    MAX_CAPO, MAX_FRET, PlayedSound, TuningPreset, fret_candidates, midi_name,
+};
 use crate::dsp::tuner::NOTE_NAMES;
 use crate::ui::app::AmpApp;
 use crate::ui::theme::Palette;
 
 const INLAY_FRETS: [u8; 9] = [3, 5, 7, 9, 12, 15, 17, 19, 21];
+
+const READOUT_SIZE: Vec2 = Vec2::new(104.0, 38.0);
 
 impl AmpApp {
     /// Body of the tuner card in fretboard view.
@@ -30,32 +34,48 @@ impl AmpApp {
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
-                    ui.add_sized(
-                        [104.0, 38.0],
-                        egui::Label::new(
-                            RichText::new(sound.label())
-                                .strong()
-                                .size(30.0)
-                                .color(label_color),
-                        ),
-                    );
+                    let (rect, _) = ui.allocate_exact_size(READOUT_SIZE, Sense::hover());
+                    let layout = |size: f32| {
+                        ui.painter().layout_no_wrap(
+                            sound.label(),
+                            FontId::proportional(size),
+                            label_color,
+                        )
+                    };
+                    // Long names (`D#m7b5/A`) shrink to fit.
+                    let mut galley = layout(30.0);
+                    if galley.size().x > rect.width() {
+                        galley = layout((30.0 * rect.width() / galley.size().x).floor());
+                    }
+                    let pos = rect.center() - galley.size() * 0.5;
+                    ui.painter().galley(pos, galley, label_color);
                 });
 
             ui.add_space(8.0);
 
             ui.vertical(|ui| {
                 let (detail, hint) = match sound {
-                    PlayedSound::Silence => ("Play a note or a chord...".to_string(), ""),
+                    PlayedSound::Silence => {
+                        ("Play a note or a chord...".to_string(), String::new())
+                    }
                     PlayedSound::Note {
                         cents,
                         frequency_hz,
                         ..
-                    } => (format!("{frequency_hz:.1} Hz  ({cents:+.0} c)"), ""),
-                    PlayedSound::Chord { notes, .. } => {
-                        (note_list(notes), "Estimated from the notes heard")
-                    }
+                    } => (
+                        format!("{frequency_hz:.1} Hz  ({cents:+.0} c)"),
+                        String::new(),
+                    ),
+                    PlayedSound::Chord { chord, notes } => (
+                        note_list(notes),
+                        if self.tuner_capo > 0 {
+                            format!("{} shape", chord.shape(self.tuner_capo).name())
+                        } else {
+                            "Estimated from the notes heard".to_string()
+                        },
+                    ),
                     PlayedSound::Notes { notes } => {
-                        (note_list(notes), "No major / minor / power chord match")
+                        (note_list(notes), "No matching chord name".to_string())
                     }
                 };
                 ui.label(
@@ -78,13 +98,29 @@ impl AmpApp {
                                 ui.selectable_value(&mut self.tuner_tuning, preset, preset.label());
                             }
                         });
+                    ui.label(RichText::new("Capo").size(11.5).color(Palette::TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("tuner_capo")
+                        .selected_text(capo_label(self.tuner_capo))
+                        .width(56.0)
+                        .show_ui(ui, |ui| {
+                            for capo in 0..=MAX_CAPO {
+                                ui.selectable_value(&mut self.tuner_capo, capo, capo_label(capo));
+                            }
+                        });
                     ui.label(RichText::new(hint).size(11.0).color(Palette::TEXT_MUTED));
                 });
             });
         });
 
         ui.add_space(8.0);
-        draw_fretboard(ui, &open_strings, sound);
+        draw_fretboard(ui, &open_strings, self.tuner_capo, sound);
+    }
+}
+
+fn capo_label(capo: u8) -> String {
+    match capo {
+        0 => "None".to_string(),
+        fret => fret.to_string(),
     }
 }
 
@@ -94,7 +130,8 @@ fn note_list(notes: &[i32]) -> String {
 }
 
 /// Draws a horizontal fretboard (string 1 on top, like tab) with the sounding pitches.
-fn draw_fretboard(ui: &mut egui::Ui, open_strings: &[i32; 6], sound: &PlayedSound) {
+/// Fret numbers count from the capo, like tab; the inlays stay where they are on the neck.
+fn draw_fretboard(ui: &mut egui::Ui, open_strings: &[i32; 6], capo: u8, sound: &PlayedSound) {
     let width = ui.available_width().max(320.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 168.0), Sense::hover());
     let p = ui.painter_at(rect);
@@ -146,11 +183,15 @@ fn draw_fretboard(ui: &mut egui::Ui, open_strings: &[i32; 6], sound: &PlayedSoun
         );
     }
     // Fret numbers
-    for f in std::iter::once(1).chain(INLAY_FRETS) {
+    for f in std::iter::once(1)
+        .chain(INLAY_FRETS)
+        .map(|f| f + capo)
+        .filter(|&f| f <= MAX_FRET)
+    {
         p.text(
             Pos2::new(fret_x(f), board.max.y + 13.0),
             Align2::CENTER_CENTER,
-            f.to_string(),
+            (f - capo).to_string(),
             FontId::proportional(10.0),
             Palette::TEXT_MUTED,
         );
@@ -177,6 +218,31 @@ fn draw_fretboard(ui: &mut egui::Ui, open_strings: &[i32; 6], sound: &PlayedSoun
         );
     }
 
+    if capo > 0 {
+        // Nothing can be played behind the capo.
+        let behind = Rect::from_min_max(
+            Pos2::new(board.min.x - open_w, board.min.y - 4.0),
+            Pos2::new(fret_x(capo), board.max.y + 4.0),
+        );
+        p.rect_filled(
+            behind,
+            CornerRadius::ZERO,
+            Palette::BG_WELL.gamma_multiply(0.7),
+        );
+        let bar = Rect::from_center_size(
+            Pos2::new(fret_x(capo), board.center().y),
+            Vec2::new((fret_w * 0.45).min(14.0), board.height() + 14.0),
+        );
+        p.rect_filled(bar, CornerRadius::same(4), Color32::from_rgb(120, 126, 140));
+        p.text(
+            Pos2::new(fret_x(capo), board.max.y + 13.0),
+            Align2::CENTER_CENTER,
+            "Capo",
+            FontId::proportional(10.0),
+            Palette::TEXT_SECONDARY,
+        );
+    }
+
     // Sounding pitches: every place on the neck that produces them.
     let (fill, radius) = match sound {
         PlayedSound::Note { .. } => (Palette::ACCENT_CYAN, 8.0),
@@ -191,7 +257,7 @@ fn draw_fretboard(ui: &mut egui::Ui, open_strings: &[i32; 6], sound: &PlayedSoun
         ),
     };
     for &midi in sound.pitches() {
-        for pos in fret_candidates(midi, open_strings, MAX_FRET) {
+        for pos in fret_candidates(midi, open_strings, capo, MAX_FRET) {
             let center = Pos2::new(fret_x(pos.fret), string_y(pos.string));
             p.circle_filled(center, radius, fill);
             if matches!(sound, PlayedSound::Note { .. }) {

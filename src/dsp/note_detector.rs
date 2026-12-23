@@ -3,8 +3,8 @@
 //! * Single notes: YIN pitch (same algorithm as the tuner) -> note name, plus every
 //!   fretboard position that produces that exact pitch in the selected tuning.
 //! * Chords: a small multi-pitch estimator (FFT peak picking + harmonic salience with
-//!   iterative cancellation) -> pitch classes -> chord name (major / minor / power,
-//!   with slash bass), e.g. `C`, `Am`, `E5`, `C/E`.
+//!   iterative cancellation) -> pitch classes -> chord name (triads, sevenths,
+//!   suspended and power chords, with slash bass), e.g. `C`, `Am7`, `Bdim`, `C/E`.
 //!
 //! Everything here runs on the UI thread. The audio thread only pushes dry input
 //! samples into the existing lock-free tuner ring buffer.
@@ -19,6 +19,8 @@ use crate::dsp::tuner::{NOTE_NAMES, detect_pitch_yin, freq_to_reading};
 
 /// Highest fret drawn and searched on the fretboard.
 pub const MAX_FRET: u8 = 22;
+/// Highest fret a capo can be set to.
+pub const MAX_CAPO: u8 = 11;
 
 /// Pitches searched for: C2 (low string in drop C) to D6 (22nd fret of a high E string).
 /// Independent of the selected tuning, so a wrong setting never changes what is heard.
@@ -96,17 +98,20 @@ pub struct FretPos {
     pub fret: u8,
 }
 
-/// Every position (fret 0..=`max_fret`) that sounds exactly `midi` in the given tuning.
-pub fn fret_candidates(midi: i32, open_strings: &[i32; 6], max_fret: u8) -> Vec<FretPos> {
+/// Every position (fret `capo`..=`max_fret`) that sounds exactly `midi` in the given tuning.
+/// Frets are counted from the nut; with a capo, the string "open" at the capo is fret `capo`.
+pub fn fret_candidates(midi: i32, open_strings: &[i32; 6], capo: u8, max_fret: u8) -> Vec<FretPos> {
     open_strings
         .iter()
         .enumerate()
         .filter_map(|(idx, &open)| {
             let fret = midi - open;
-            (0..=max_fret as i32).contains(&fret).then_some(FretPos {
-                string: idx as u8 + 1,
-                fret: fret as u8,
-            })
+            (i32::from(capo)..=i32::from(max_fret))
+                .contains(&fret)
+                .then_some(FretPos {
+                    string: idx as u8 + 1,
+                    fret: fret as u8,
+                })
         })
         .collect()
 }
@@ -133,23 +138,63 @@ pub enum ChordQuality {
     Major,
     Minor,
     Power,
+    Dominant7,
+    Major7,
+    Minor7,
+    Diminished,
+    Diminished7,
+    HalfDiminished,
+    Augmented,
+    Sus4,
+    Sus2,
 }
 
 impl ChordQuality {
     /// Templates tried in order: (quality, chord tones, fifth omitted?).
-    const TEMPLATES: [(Self, &'static [u8], bool); 5] = [
+    const TEMPLATES: [(Self, &'static [u8], bool); 17] = [
         (Self::Major, &[0, 4, 7], false),
         (Self::Minor, &[0, 3, 7], false),
         (Self::Power, &[0, 7], false),
         (Self::Major, &[0, 4], true),
         (Self::Minor, &[0, 3], true),
+        (Self::Dominant7, &[0, 4, 7, 10], false),
+        (Self::Major7, &[0, 4, 7, 11], false),
+        (Self::Minor7, &[0, 3, 7, 10], false),
+        (Self::Dominant7, &[0, 4, 10], true),
+        (Self::Major7, &[0, 4, 11], true),
+        (Self::Minor7, &[0, 3, 10], true),
+        (Self::Diminished, &[0, 3, 6], false),
+        (Self::Diminished7, &[0, 3, 6, 9], false),
+        (Self::HalfDiminished, &[0, 3, 6, 10], false),
+        (Self::Augmented, &[0, 4, 8], false),
+        (Self::Sus4, &[0, 5, 7], false),
+        (Self::Sus2, &[0, 2, 7], false),
     ];
+
+    /// Weight every tone but the root must reach. Major, minor and power chords are what
+    /// a guitar plays most, so anything else needs clear evidence: a faint extra tone is
+    /// more likely a stray partial than a seventh.
+    fn min_tone_weight(self) -> f32 {
+        match self {
+            Self::Major | Self::Minor | Self::Power => 0.0,
+            _ => 0.12,
+        }
+    }
 
     fn suffix(self) -> &'static str {
         match self {
             Self::Major => "",
             Self::Minor => "m",
             Self::Power => "5",
+            Self::Dominant7 => "7",
+            Self::Major7 => "maj7",
+            Self::Minor7 => "m7",
+            Self::Diminished => "dim",
+            Self::Diminished7 => "dim7",
+            Self::HalfDiminished => "m7b5",
+            Self::Augmented => "aug",
+            Self::Sus4 => "sus4",
+            Self::Sus2 => "sus2",
         }
     }
 }
@@ -172,17 +217,30 @@ impl ChordGuess {
             base
         }
     }
+
+    /// The chord whose open-position shape gives this one with a capo on fret `capo`.
+    pub fn shape(self, capo: u8) -> Self {
+        let down = |pc: u8| (i32::from(pc) - i32::from(capo)).rem_euclid(12) as u8;
+        Self {
+            root_pc: down(self.root_pc),
+            bass_pc: down(self.bass_pc),
+            ..self
+        }
+    }
 }
 
-/// Picks the best major / minor / power-chord template for the weighted pitch classes.
+/// Picks the best chord template for the weighted pitch classes.
 /// `weights[pc]` must be normalized to a max of 1.0. Returns `None` when no template
 /// fully explains the sounding pitch classes.
 ///
-/// `bass_pc` is the pitch class of the lowest clearly-sounding note, if any.
+/// `lowest_pc` is the pitch class of the lowest note; `bass_pc` is the same if that note is
+/// clearly sounding. Chords made of the same notes (Asus4 = Dsus2, Am7 = C6, every inversion
+/// of a dim7 or aug) are named after it.
 /// `allow_no_fifth` enables root + third templates (used when the root is doubled,
 /// e.g. `E2 E3 G3`), so a strummed chord whose fifth is faint still gets a name.
 fn match_chord(
     weights: &[f32; 12],
+    lowest_pc: u8,
     bass_pc: Option<u8>,
     allow_no_fifth: bool,
 ) -> Option<ChordGuess> {
@@ -199,7 +257,11 @@ fn match_chord(
             }
             let tones: Vec<u8> = intervals.iter().map(|i| (root + i) % 12).collect();
             // Every template tone must be sounding.
-            if tones.iter().any(|&t| weights[t as usize] <= 0.0) {
+            if tones.iter().any(|&t| weights[t as usize] <= 0.0)
+                || tones[1..]
+                    .iter()
+                    .any(|&t| weights[t as usize] < quality.min_tone_weight())
+            {
                 continue;
             }
             let inside: f32 = tones.iter().map(|&t| weights[t as usize]).sum();
@@ -215,8 +277,10 @@ fn match_chord(
             let mut score = inside - 1.5 * outside;
             if bass_pc == Some(root) {
                 score += 0.15;
+            } else if lowest_pc == root {
+                score += 0.08;
             }
-            // Prefer the fuller triad when both a triad and a power chord fit.
+            // Prefer the fuller chord when both it and a part of it fit.
             score += 0.05 * tones.len() as f32;
             if no_fifth {
                 score -= 0.2;
@@ -436,7 +500,7 @@ pub enum PlayedSound {
         chord: ChordGuess,
         notes: Vec<i32>,
     },
-    /// Several pitches that don't form a major / minor / power chord.
+    /// Several pitches that don't form a chord with a known name.
     Notes {
         notes: Vec<i32>,
     },
@@ -512,7 +576,8 @@ fn classify_pitches(pitches: &[PitchEstimate]) -> PlayedSound {
     let bass_pc = (lowest.salience >= 0.35 * max_sal).then_some(lowest.midi.rem_euclid(12) as u8);
     let allow_no_fifth = kept.len() >= 3;
     let notes = kept.iter().map(|p| p.midi).collect();
-    match match_chord(&weights, bass_pc, allow_no_fifth) {
+    let lowest_pc = lowest.midi.rem_euclid(12) as u8;
+    match match_chord(&weights, lowest_pc, bass_pc, allow_no_fifth) {
         Some(chord) => PlayedSound::Chord { chord, notes },
         None => PlayedSound::Notes { notes },
     }
@@ -760,15 +825,15 @@ mod tests {
 
     #[test]
     fn fret_candidates_for_e4_in_standard_tuning() {
-        let c = fret_candidates(64, &STD, MAX_FRET);
+        let c = fret_candidates(64, &STD, 0, MAX_FRET);
         let got: Vec<(u8, u8)> = c.iter().map(|p| (p.string, p.fret)).collect();
         assert_eq!(got, vec![(1, 0), (2, 5), (3, 9), (4, 14), (5, 19)]);
         for p in c {
             assert_eq!(fret_midi(p, &STD), 64);
         }
-        assert!(fret_candidates(39, &STD, MAX_FRET).is_empty());
+        assert!(fret_candidates(39, &STD, 0, MAX_FRET).is_empty());
         assert_eq!(
-            fret_candidates(39, &TuningPreset::HalfStepDown.open_strings(), MAX_FRET),
+            fret_candidates(39, &TuningPreset::HalfStepDown.open_strings(), 0, MAX_FRET),
             vec![FretPos { string: 6, fret: 0 }]
         );
     }
@@ -783,6 +848,18 @@ mod tests {
             bass_pc: 4,
         };
         assert_eq!(c.name(), "C/E");
+        assert_eq!(c.shape(3).name(), "A/C#");
+        assert_eq!(c.shape(0), c);
+    }
+
+    #[test]
+    fn capo_removes_the_positions_behind_it() {
+        // E4 with a capo on fret 2: string 1 open is F#4, so only strings 2 to 5 are left.
+        let c = fret_candidates(64, &STD, 2, MAX_FRET);
+        let got: Vec<(u8, u8)> = c.iter().map(|p| (p.string, p.fret)).collect();
+        assert_eq!(got, vec![(2, 5), (3, 9), (4, 14), (5, 19)]);
+        // A string left open sounds at the capo.
+        assert!(fret_candidates(66, &STD, 2, MAX_FRET).contains(&FretPos { string: 1, fret: 2 }));
     }
 
     #[test]
@@ -811,7 +888,7 @@ mod tests {
         // D2 (drop D) while the view is still set to standard tuning.
         let got = analyze(&strum(&[38]));
         assert_eq!(got.label(), "D2");
-        assert!(fret_candidates(38, &STD, MAX_FRET).is_empty());
+        assert!(fret_candidates(38, &STD, 0, MAX_FRET).is_empty());
     }
 
     #[test]
@@ -841,6 +918,38 @@ mod tests {
             let got = analyze(&strum(notes));
             assert_eq!(got.label(), *want, "notes {notes:?} -> {got:?}");
         }
+    }
+
+    #[test]
+    fn sevenths_diminished_and_suspended_chords() {
+        let cases: &[(&[i32], &str)] = &[
+            (&[40, 47, 50, 56, 59, 64], "E7"),
+            (&[48, 52, 55, 59, 64], "Cmaj7"),
+            (&[45, 52, 55, 60, 64], "Am7"), // same notes as C6
+            (&[47, 53, 59, 62], "Bdim"),
+            (&[50, 56, 59, 65], "Ddim7"), // same notes as Fdim7, G#dim7, Bdim7
+            (&[47, 53, 57, 62], "Bm7b5"), // same notes as Dm6
+            (&[48, 52, 56, 60], "Caug"),  // same notes as Eaug, G#aug
+            (&[45, 52, 57, 62, 64], "Asus4"),
+            (&[50, 57, 62, 64], "Dsus2"), // same notes as Asus4
+        ];
+        for (notes, want) in cases {
+            let got = analyze(&strum(notes));
+            assert_eq!(got.label(), *want, "notes {notes:?} -> {got:?}");
+        }
+    }
+
+    #[test]
+    fn faint_seventh_does_not_rename_a_triad() {
+        let est = |midi, salience| PitchEstimate {
+            midi,
+            freq: midi_to_hz(midi as f32),
+            salience,
+        };
+        let c = [est(48, 1.0), est(52, 0.6), est(55, 0.6)];
+        let with_seventh = |s| classify_pitches(&[c[0], c[1], c[2], est(58, s)]).label();
+        assert_eq!(with_seventh(0.1), "C");
+        assert_eq!(with_seventh(0.4), "C7");
     }
 
     #[test]
