@@ -3,8 +3,8 @@
 //! * Single notes: YIN pitch (same algorithm as the tuner) -> note name, plus every
 //!   fretboard position that produces that exact pitch in the selected tuning.
 //! * Chords: a small multi-pitch estimator (FFT peak picking + harmonic salience with
-//!   iterative cancellation) -> pitch classes -> chord name (triads, sevenths,
-//!   suspended and power chords, with slash bass), e.g. `C`, `Am7`, `Bdim`, `C/E`.
+//!   iterative cancellation) -> pitch classes -> chord name (triads, sixths to
+//!   ninths, suspended and power chords, with slash bass), e.g. `C`, `Am7`, `Bdim`, `C/E`.
 //!
 //! Everything here runs on the UI thread. The audio thread only pushes dry input
 //! samples into the existing lock-free tuner ring buffer.
@@ -147,11 +147,22 @@ pub enum ChordQuality {
     Augmented,
     Sus4,
     Sus2,
+    MinorMajor7,
+    Dominant7Sus4,
+    Add9,
+    Sixth,
+    Minor6,
+    Dominant7Flat5,
+    Dominant7Sharp5,
+    Dominant7Flat9,
+    Ninth,
+    Minor9,
+    Major9,
 }
 
 impl ChordQuality {
     /// Templates tried in order: (quality, chord tones, fifth omitted?).
-    const TEMPLATES: [(Self, &'static [u8], bool); 17] = [
+    const TEMPLATES: [(Self, &'static [u8], bool); 32] = [
         (Self::Major, &[0, 4, 7], false),
         (Self::Minor, &[0, 3, 7], false),
         (Self::Power, &[0, 7], false),
@@ -169,6 +180,21 @@ impl ChordQuality {
         (Self::Augmented, &[0, 4, 8], false),
         (Self::Sus4, &[0, 5, 7], false),
         (Self::Sus2, &[0, 2, 7], false),
+        (Self::MinorMajor7, &[0, 3, 7, 11], false),
+        (Self::Dominant7Sus4, &[0, 5, 7, 10], false),
+        (Self::Add9, &[0, 2, 4, 7], false),
+        (Self::Sixth, &[0, 4, 7, 9], false),
+        (Self::Minor6, &[0, 3, 7, 9], false),
+        (Self::Dominant7Flat5, &[0, 4, 6, 10], false),
+        (Self::Dominant7Sharp5, &[0, 4, 8, 10], false),
+        (Self::Dominant7Flat9, &[0, 1, 4, 7, 10], false),
+        (Self::Ninth, &[0, 2, 4, 7, 10], false),
+        (Self::Minor9, &[0, 2, 3, 7, 10], false),
+        (Self::Major9, &[0, 2, 4, 7, 11], false),
+        (Self::Dominant7Flat9, &[0, 1, 4, 10], true),
+        (Self::Ninth, &[0, 2, 4, 10], true),
+        (Self::Minor9, &[0, 2, 3, 10], true),
+        (Self::Major9, &[0, 2, 4, 11], true),
     ];
 
     /// Weight every tone but the root must reach. Major, minor and power chords are what
@@ -195,6 +221,17 @@ impl ChordQuality {
             Self::Augmented => "aug",
             Self::Sus4 => "sus4",
             Self::Sus2 => "sus2",
+            Self::MinorMajor7 => "mM7",
+            Self::Dominant7Sus4 => "7sus4",
+            Self::Add9 => "add9",
+            Self::Sixth => "6",
+            Self::Minor6 => "m6",
+            Self::Dominant7Flat5 => "7b5",
+            Self::Dominant7Sharp5 => "7#5",
+            Self::Dominant7Flat9 => "7b9",
+            Self::Ninth => "9",
+            Self::Minor9 => "m9",
+            Self::Major9 => "maj9",
         }
     }
 }
@@ -921,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn sevenths_diminished_and_suspended_chords() {
+    fn sevenths_ninths_and_other_chords() {
         let cases: &[(&[i32], &str)] = &[
             (&[40, 47, 50, 56, 59, 64], "E7"),
             (&[48, 52, 55, 59, 64], "Cmaj7"),
@@ -932,6 +969,17 @@ mod tests {
             (&[48, 52, 56, 60], "Caug"),  // same notes as Eaug, G#aug
             (&[45, 52, 57, 62, 64], "Asus4"),
             (&[50, 57, 62, 64], "Dsus2"), // same notes as Asus4
+            (&[45, 52, 56, 60, 64], "AmM7"),
+            (&[45, 52, 55, 62, 64], "A7sus4"),
+            (&[48, 52, 55, 62, 64], "Cadd9"),
+            (&[45, 52, 57, 61, 66], "A6"),  // same notes as F#m7
+            (&[45, 52, 57, 60, 66], "Am6"), // same notes as F#m7b5
+            (&[45, 51, 55, 61], "A7b5"),
+            (&[45, 53, 55, 61], "A7#5"),
+            (&[48, 52, 58, 61], "C7b9"), // ninth chords are usually played without the fifth
+            (&[48, 52, 58, 62], "C9"),
+            (&[48, 51, 58, 62], "Cm9"),
+            (&[48, 52, 59, 62], "Cmaj9"),
         ];
         for (notes, want) in cases {
             let got = analyze(&strum(notes));
