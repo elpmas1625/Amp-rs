@@ -56,6 +56,7 @@ Windows 環境（**YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2** 等の ASIO オー�
 | **🎚️ Built-in DSP Effects** | **Noise Gate**（アンプ前段・ヒステリシス/ホールド付）、**3-Band Tone Stack EQ**（`f64` Biquad: 120 Hz / 800 Hz / 3.2 kHz）、**Delay**（フィードバック LPF 付）＆ **Freeverb Reverb**（キャビネット後段） |
 | **🎵 Chromatic Tuner & Presets** | YIN ピッチ検出＋セント針メーターのクロマチックチューナー（弾いた単音・コード名と押弦位置を指板上に示す **Fretboard** 表示に切替可能）、`.json` プリセット保存/読込、終了時オートセーブ＆起動時自動復元 |
 | **📺 YouTube Practice Player** | Windows WebView2 上の **公式 YouTube IFrame Player API** を別ウィンドウで可視表示。URL / 動画 ID 読込、再生速度変更（`0.5x`〜`1.5x`）、A-B 区間リピート、履歴・ブックマーク保存に対応（音声キャプチャ・ダウンロード非実施） |
+| **🎼 Tab Player** | alphaTex 形式のタブ譜（`.atex`）を別ウィンドウで表示・再生（オフライン動作）。再生速度変更（25〜150%）、メトロノーム、カウントイン、ループ、トラック切替 / ソロ、いま押さえる位置と次の位置のダイアグラム表示に対応。Tuner の **Fretboard** 表示と連動し、弾いた音が合うと緑色に点灯 |
 | **🎙️ Guitar Recorder & Metronome** | ギター DSP 出力のみを SPSC リングバッファ経由で `.wav` 録音（YouTube 音声・メトロノーム・再生トラック音は非混入）。サンプルカウンタ駆動のジッターレスメトロノーム（BPM・拍子・カウントイン・録音時 BPM の再生自動同期）、重ね弾きモニター、YouTube 同期スタート＆オフセット調整に対応 |
 | **🛡️ Lock-Free & Safety** | オーディオコールバック内のヒープ確保・ロックを排除。SPSC ホットスワップ（64-sample フェードイン）＋ NaN/Inf 遮断 & $C^1$ ソフトリミッターで聴覚と機材を保護 |
 | **🖥️ Native Windows Studio UI** | ダークスタジオテーマのネイティブ GUI（リリース版はコンソール非表示）。普段使うコア操作を常時表示し、オプション FX は折りたたみラックに集約 |
@@ -160,4 +161,4 @@ This project is licensed under the **GNU General Public License v3.0 (GPL-3.0-on
 ### Third-Party Notices & Trademarks
 
 - **ASIO** is a trademark and software of Steinberg Media Technologies GmbH. This application links against the Steinberg ASIO SDK under the terms of the GNU General Public License Version 3 (GPLv3).
-- Built with [NeuralAmpModeler-rs](https://crates.io/crates/NeuralAmpModeler-rs) (Apache-2.0), [cpal](https://crates.io/crates/cpal) (Apache-2.0), [eframe / egui](https://crates.io/crates/eframe) (MIT / Apache-2.0), [wry / tao](https://crates.io/crates/wry) (MIT / Apache-2.0), and other open-source Rust crates.
+- Built with [NeuralAmpModeler-rs](https://crates.io/crates/NeuralAmpModeler-rs) (Apache-2.0), [cpal](https://crates.io/crates/cpal) (Apache-2.0), [eframe / egui](https://crates.io/crates/eframe) (MIT / Apache-2.0), [wry / tao](https://crates.io/crates/wry) (MIT / Apache-2.0), [alphaTab](https://github.com/CoderLine/alphaTab) (MPL-2.0, bundled with the Bravura font under SIL OFL 1.1 and the Sonivox soundfont under Apache-2.0), and other open-source Rust crates.

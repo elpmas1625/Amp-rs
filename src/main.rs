@@ -7,6 +7,7 @@ mod license;
 mod preset;
 mod recorder;
 mod state;
+mod tab;
 mod ui;
 mod youtube;
 

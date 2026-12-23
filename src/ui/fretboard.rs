@@ -8,6 +8,7 @@ use crate::dsp::note_detector::{
     MAX_CAPO, MAX_FRET, PlayedSound, TuningPreset, fret_candidates, midi_name,
 };
 use crate::dsp::tuner::NOTE_NAMES;
+use crate::tab::TabNote;
 use crate::ui::app::AmpApp;
 use crate::ui::theme::Palette;
 
@@ -113,7 +114,13 @@ impl AmpApp {
         });
 
         ui.add_space(8.0);
-        draw_fretboard(ui, &open_strings, self.tuner_capo, sound);
+        draw_fretboard(
+            ui,
+            &open_strings,
+            self.tuner_capo,
+            sound,
+            self.tab.fretboard_notes(),
+        );
     }
 }
 
@@ -129,9 +136,25 @@ fn note_list(notes: &[i32]) -> String {
     names.join("  ")
 }
 
-/// Draws a horizontal fretboard (string 1 on top, like tab) with the sounding pitches.
+/// Whether a tab note is among the detected pitches. Within a chord, a note an octave or more
+/// above a detected one counts too: its partials coincide with those of the lower note, so
+/// the detector often reports only that one.
+fn tab_note_heard(midi: i32, tab_note_count: usize, pitches: &[i32]) -> bool {
+    pitches
+        .iter()
+        .any(|&p| p == midi || (tab_note_count > 1 && midi > p && (midi - p) % 12 == 0))
+}
+
+/// Draws a horizontal fretboard (string 1 on top, like tab) with the sounding pitches and
+/// the notes the Tab Player is playing.
 /// Fret numbers count from the capo, like tab; the inlays stay where they are on the neck.
-fn draw_fretboard(ui: &mut egui::Ui, open_strings: &[i32; 6], capo: u8, sound: &PlayedSound) {
+fn draw_fretboard(
+    ui: &mut egui::Ui,
+    open_strings: &[i32; 6],
+    capo: u8,
+    sound: &PlayedSound,
+    tab_notes: &[TabNote],
+) {
     let width = ui.available_width().max(320.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 168.0), Sense::hover());
     let p = ui.painter_at(rect);
@@ -258,6 +281,12 @@ fn draw_fretboard(ui: &mut egui::Ui, open_strings: &[i32; 6], capo: u8, sound: &
     };
     for &midi in sound.pitches() {
         for pos in fret_candidates(midi, open_strings, capo, MAX_FRET) {
+            if tab_notes
+                .iter()
+                .any(|n| (n.string, n.fret) == (pos.string, pos.fret))
+            {
+                continue; // drawn below as a matched tab note
+            }
             let center = Pos2::new(fret_x(pos.fret), string_y(pos.string));
             p.circle_filled(center, radius, fill);
             if matches!(sound, PlayedSound::Note { .. }) {
@@ -270,5 +299,32 @@ fn draw_fretboard(ui: &mut egui::Ui, open_strings: &[i32; 6], capo: u8, sound: &
                 );
             }
         }
+    }
+
+    // Tab notes: amber rings, filled green while their pitch is heard.
+    for note in tab_notes.iter().filter(|n| n.fret <= MAX_FRET) {
+        let center = Pos2::new(fret_x(note.fret), string_y(note.string));
+        if tab_note_heard(note.midi, tab_notes.len(), sound.pitches()) {
+            p.circle_filled(center, 10.0, Palette::LED_GREEN);
+        } else {
+            p.circle_stroke(center, 9.5, Stroke::new(2.0_f32, Palette::ACCENT_AMBER));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_notes_match_exactly_except_octaves_inside_a_chord() {
+        // E5 power chord E2 B2 E3, detected as E2 B2.
+        assert!(tab_note_heard(40, 3, &[40, 47]));
+        assert!(tab_note_heard(52, 3, &[40, 47]));
+        assert!(!tab_note_heard(55, 3, &[40, 47]));
+        // A lower octave is never implied, nor is any octave for a single note.
+        assert!(!tab_note_heard(40, 3, &[52]));
+        assert!(!tab_note_heard(52, 1, &[40]));
+        assert!(!tab_note_heard(40, 1, &[]));
     }
 }

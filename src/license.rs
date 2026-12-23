@@ -37,7 +37,27 @@ pub const THIRD_PARTY_NOTICES: &str = "\
 - ringbuf: MIT OR Apache-2.0
 - rustfft: MIT OR Apache-2.0
 - serde / serde_json: MIT OR Apache-2.0
-- anyhow / atomic_float / tracing / tracing-subscriber: MIT OR Apache-2.0";
+- anyhow / atomic_float / tracing / tracing-subscriber: MIT OR Apache-2.0
+- alphaTab 1.9.0 (bundled, unmodified): MPL-2.0, (c) Daniel Kuschny and Contributors
+  Source code: https://github.com/CoderLine/alphaTab
+- Bravura music font (bundled): SIL OFL 1.1, (c) Steinberg Media Technologies GmbH
+- Sonivox soundfont (bundled): Apache-2.0, (c) Sonic Network Inc.";
+
+/// License texts of the assets embedded for the Tab Player.
+const BUNDLED_ASSET_LICENSES: [(&str, &str); 3] = [
+    (
+        "alphaTab",
+        include_str!("../resources/alphatab/LICENSE-alphaTab.txt"),
+    ),
+    (
+        "Bravura",
+        include_str!("../resources/alphatab/LICENSE-Bravura.txt"),
+    ),
+    (
+        "Sonivox",
+        include_str!("../resources/alphatab/LICENSE-sonivox.txt"),
+    ),
+];
 
 /// Formats the short version banner printed by `--version` / `-V`.
 pub fn format_cli_version() -> String {
@@ -46,6 +66,10 @@ pub fn format_cli_version() -> String {
 
 /// Formats the full license and third-party notice output printed by `--license`.
 pub fn format_cli_license() -> String {
+    let asset_licenses: String = BUNDLED_ASSET_LICENSES
+        .iter()
+        .map(|(name, text)| format!("\n\n=== {name} License (Full Text) ===\n\n{text}"))
+        .collect();
     format!(
         "{APP_NAME} v{APP_VERSION}\n\
          License: {APP_LICENSE_ID}\n\
@@ -54,7 +78,7 @@ pub fn format_cli_license() -> String {
          === Third-Party Notices & Trademarks ===\n\
          {THIRD_PARTY_NOTICES}\n\n\
          === GNU General Public License v3.0 (Full Text) ===\n\n\
-         {GPL_V3_TEXT}"
+         {GPL_V3_TEXT}{asset_licenses}"
     )
 }
 
@@ -82,5 +106,8 @@ mod tests {
         assert!(text.contains("Steinberg Media Technologies GmbH"));
         assert!(text.contains("NeuralAmpModeler-rs"));
         assert!(text.contains("GNU GENERAL PUBLIC LICENSE"));
+        assert!(text.contains("Mozilla Public License Version 2.0"));
+        assert!(text.contains("SIL OPEN FONT LICENSE"));
+        assert!(text.contains("Apache License"));
     }
 }

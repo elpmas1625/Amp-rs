@@ -30,6 +30,7 @@ use crate::recorder::{
     generate_recording_path,
 };
 use crate::state::{DspCommand, SharedState};
+use crate::ui::tab_panel::TabPanel;
 use crate::ui::theme::configure_visuals_and_fonts;
 use crate::youtube::session::{
     MAX_HISTORY_ENTRIES, PlayerLifecycleState, PracticePlaybackSnapshot, PracticeSessionBus,
@@ -46,6 +47,7 @@ pub(super) enum OptionalTab {
     GateEq,
     Spatial,
     Tuner,
+    TabPlayer,
     All,
 }
 
@@ -214,6 +216,9 @@ pub struct AmpApp {
     pub(super) tuner_tuning: TuningPreset,
     pub(super) tuner_capo: u8,
     pub(super) note_detector: NoteDetector,
+
+    // Tab Player (separate WebView2 window)
+    pub(super) tab: TabPanel,
 
     // Phase 4 Preset state
     pub(super) active_preset_name: Option<String>,
@@ -448,6 +453,7 @@ impl AmpApp {
             tuner_tuning: launch.ui.tuner_tuning,
             tuner_capo: launch.ui.tuner_capo.min(MAX_CAPO),
             note_detector: NoteDetector::new(),
+            tab: TabPanel::new(launch.ui.last_tab_path.clone()),
             active_preset_name: launch.initial_preset_name,
             preset_status: None,
             pedals,
@@ -580,6 +586,7 @@ impl AmpApp {
                 show_optional_fx: self.show_optional_fx,
                 show_youtube_panel: self.show_youtube_panel,
                 show_recorder_panel: self.show_recorder_panel,
+                last_tab_path: self.tab.path.clone(),
             },
             youtube: YoutubeConfig {
                 last_url: if self.youtube_url_input.trim().is_empty() {
@@ -2079,7 +2086,10 @@ impl eframe::App for AmpApp {
         // 2b. Poll YouTube Practice Player WebView2 events & external session commands.
         self.poll_youtube_events();
 
-        // 2c. Poll Recording worker completions & metronome beat flashes.
+        // 2c. Poll the Tab Player window (loaded tab, notes being played).
+        self.poll_tab_events();
+
+        // 2d. Poll Recording worker completions & metronome beat flashes.
         self.poll_recorder_events();
 
         // 3. Update level meters, smoothed DSP CPU telemetry, and optional tuner.
@@ -2097,13 +2107,14 @@ impl eframe::App for AmpApp {
 
         // 4. Request smooth 60 FPS repaints while audio or loading is active.
         if self.host.is_some()
+            || self.tab.playing
             || self.loading_nam
             || self.loading_cab
             || self.loading_track
             || self.loading_pedals.iter().any(|&l| l)
         {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.youtube_state.window_open {
+        } else if self.youtube_state.window_open || self.tab.window_open {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else if self.pending_config_save_since.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -2114,6 +2125,7 @@ impl eframe::App for AmpApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_app_config_now();
+        self.tab.shutdown();
         if let Some(ref mut yt) = self.youtube_host {
             yt.shutdown();
         }

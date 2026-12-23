@@ -55,7 +55,7 @@ impl AmpApp {
         count
     }
 
-    fn open_optional_tab(&mut self, tab: OptionalTab) {
+    pub(super) fn open_optional_tab(&mut self, tab: OptionalTab) {
         self.show_optional_fx = true;
         self.optional_tab = tab;
         if tab == OptionalTab::Tuner && !self.show_tuner {
@@ -1149,7 +1149,7 @@ impl AmpApp {
                     .on_hover_text(if self.show_optional_fx {
                         "Collapse Optional FX & Tools"
                     } else {
-                        "Expand Optional FX & Tools (Pedals, Gate, EQ, Delay, Reverb, Tuner)"
+                        "Expand Optional FX & Tools (Pedals, Gate, EQ, Delay, Reverb, Tuner, Tab Player)"
                     })
                     .clicked()
                 {
@@ -1171,6 +1171,18 @@ impl AmpApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !self.show_optional_fx {
                         // Collapsed quick-status LED chips (click any chip to jump right in)
+                        if status_chip(
+                            ui,
+                            "Tab Player",
+                            Palette::LED_GREEN,
+                            self.tab.window_open,
+                            false,
+                        )
+                        .on_hover_text("Open Tab Player")
+                        .clicked()
+                        {
+                            self.open_optional_tab(OptionalTab::TabPlayer);
+                        }
                         if status_chip(ui, "Tuner", Palette::LED_GREEN, self.show_tuner, false)
                             .on_hover_text("Open Chromatic Tuner")
                             .clicked()
@@ -1230,6 +1242,17 @@ impl AmpApp {
                         .clicked()
                         {
                             self.optional_tab = OptionalTab::All;
+                        }
+                        if status_chip(
+                            ui,
+                            "Tab Player",
+                            Palette::LED_GREEN,
+                            self.tab.window_open,
+                            self.optional_tab == OptionalTab::TabPlayer,
+                        )
+                        .clicked()
+                        {
+                            self.optional_tab = OptionalTab::TabPlayer;
                         }
                         if status_chip(
                             ui,
@@ -1297,6 +1320,7 @@ impl AmpApp {
                 OptionalTab::GateEq => self.render_gate_and_eq_module(ui),
                 OptionalTab::Spatial => self.render_spatial_effects_module(ui),
                 OptionalTab::Tuner => self.render_tuner_module(ui),
+                OptionalTab::TabPlayer => self.render_tab_player_module(ui),
                 OptionalTab::All => {
                     self.render_pedalboard_module(ui);
                     ui.add_space(10.0);
@@ -1305,6 +1329,8 @@ impl AmpApp {
                     self.render_spatial_effects_module(ui);
                     ui.add_space(10.0);
                     self.render_tuner_module(ui);
+                    ui.add_space(10.0);
+                    self.render_tab_player_module(ui);
                 }
             }
         });

@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Amp-rs — Tab Player</title>
+  <style>
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      background: #0d0f14; color: #c8d0dc;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    [hidden] { display: none !important; }
+    #player { display: flex; flex-direction: column; width: 100vw; height: 100vh; }
+    #toolbar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+      padding: 6px 10px; background: #171a22; font-size: 12px;
+    }
+    #toolbar .name { font-weight: 600; color: #f0f4f8; margin-right: 6px; }
+    #toolbar .muted { color: #8b95a5; }
+    #toolbar label { display: inline-flex; align-items: center; gap: 4px; }
+    #toolbar button, #toolbar select {
+      background: #262c38; color: #f0f4f8; border: 1px solid #3a4252;
+      border-radius: 5px; font-size: 12px;
+    }
+    #toolbar button { padding: 3px 10px; cursor: pointer; }
+    #toolbar select { padding: 2px 4px; }
+    #toolbar button.on { background: #1f5a3a; border-color: #38d67c; }
+    #toolbar button:disabled { opacity: .45; cursor: default; }
+    #toolbar input[type=range] { width: 90px; }
+    #fingering {
+      display: flex; gap: 18px; align-items: center;
+      padding: 6px 12px 8px; background: #12151c; border-bottom: 1px solid #2c3240;
+    }
+    #fingering .cap { font-size: 11px; color: #8b95a5; letter-spacing: .04em; margin-bottom: 2px; }
+    #fingering .cap b { color: #f0f4f8; font-weight: 600; margin-left: 6px; }
+    #fingering svg { display: block; }
+    #fingering .legend { color: #6f7889; font-size: 11px; max-width: 260px; line-height: 1.4; }
+    #scroll { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; background: #f6f4ef; }
+    #score { padding: 0 6px; }
+    .at-cursor-bar { background: rgba(76, 194, 232, 0.12); }
+    .at-cursor-beat { background: rgba(236, 168, 62, 0.85); width: 3px; }
+    .at-selection div { background: rgba(76, 194, 232, 0.25); }
+    #message {
+      position: fixed; inset: 0; z-index: 2000; display: flex; align-items: center;
+      justify-content: center; padding: 24px; text-align: center; white-space: pre-wrap;
+      background: #0d0f14; color: #8b95a5; font-size: 13px; line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+  <div id="player">
+    <div id="toolbar">
+      <span class="name" id="name"></span>
+      <label id="track-wrap" title="Track to show and follow" hidden>Track <select id="track"></select></label>
+      <button id="solo" title="Hear only the selected track" hidden>Solo</button>
+      <button id="play" disabled title="Play / Pause (Space)">▶ Play</button>
+      <button id="stop" disabled title="Back to start">■</button>
+      <label title="Playback speed">Speed
+        <input type="range" id="speed" min="25" max="150" step="5" value="100" />
+        <span id="speed-value">100%</span></label>
+      <button id="metronome" title="Metronome click">Metronome</button>
+      <button id="count-in" title="One bar of clicks before playback">Count-in</button>
+      <button id="loop" title="Repeat the tab, or the bars selected by dragging across them">Loop</button>
+      <label title="Volume of the tab playback">Tab sound
+        <input type="range" id="volume" min="0" max="100" step="5" value="70" /></label>
+      <span class="muted" id="position"></span>
+      <span class="muted" id="status"></span>
+    </div>
+    <div id="fingering">
+      <div><div class="cap">NOW<b id="now-label"></b></div><svg id="now" width="250" height="112"></svg></div>
+      <div><div class="cap">NEXT<b id="next-label"></b></div><svg id="next" width="250" height="112"></svg></div>
+      <div class="legend">● fretted (number = fret), ○ open string, × muted. String 1 (high) on top, like the tab.</div>
+    </div>
+    <div id="scroll"><div id="score"></div></div>
+  </div>
+  <div id="message">Load an alphaTex tab (.atex) from Tab Player in the Amp-rs main window.</div>
+  <script src="/alphatab/alphaTab.min.js"></script>
+  <script>
+  (function () {
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const EMPTY_MESSAGE = $("message").textContent;
+    let api = null;
+    let playerReady = false;
+    let loaded = false;
+    let failed = false;
+    let lastNotes = "[]";
+
+    function post(msg) {
+      if (window.ipc) window.ipc.postMessage(JSON.stringify(msg));
+    }
+
+    // Covers the player while there is no tab to show; null uncovers it.
+    function showMessage(text) {
+      $("message").hidden = text === null;
+      $("message").textContent = text || "";
+    }
+
+    function unload() {
+      loaded = false;
+      if (api) api.stop();
+      updateTransport();
+      postNotes([]);
+    }
+
+    // Only the first error of a load is reported; alphaTab may follow up with others.
+    function fail(message) {
+      if (failed) return;
+      failed = true;
+      unload();
+      showMessage("Could not open this tab.\n\n" + message);
+      post({ type: "tab_error", message: message });
+    }
+
+    // alphaTex errors carry the reason in their diagnostics, not in the message.
+    function describeError(e) {
+      const ERROR = 2;
+      const first = [e.lexerDiagnostics, e.parserDiagnostics, e.semanticDiagnostics]
+        .flatMap((list) => (list ? [...list] : []))
+        .find((d) => d.severity === ERROR);
+      if (!first) return e.message || String(e);
+      return (first.start ? "Line " + first.start.line + ": " : "") + first.message;
+    }
+
+    function updateTransport() {
+      const usable = loaded && playerReady;
+      $("play").disabled = !usable;
+      $("stop").disabled = !usable;
+      $("status").textContent = loaded && !playerReady ? "Loading sounds…" : "";
+    }
+
+    // ---- Notes of a beat --------------------------------------------------
+    // alphaTab numbers strings from the lowest; tabs (and Amp-rs) from the highest.
+    function beatNotes(beat) {
+      if (!beat || beat.isRest) return [];
+      const staff = beat.voice.bar.staff;
+      return beat.notes.map((note) => ({
+        string: staff.tuning.length - note.string + 1,
+        fret: note.fret,
+        neckFret: note.fret + staff.capo,  // tabs count frets from the capo
+        midi: note.realValue,
+        dead: note.isDead
+      }));
+    }
+
+    function nextNoteBeat(beat) {
+      let b = beat && beat.nextBeat;
+      while (b && b.isRest) b = b.nextBeat;
+      return b;
+    }
+
+    // The main window marks real neck positions. Dead notes have no pitch to listen for.
+    function postNotes(notes) {
+      const sounding = notes.filter((n) => !n.dead)
+        .map((n) => ({ string: n.string, fret: n.neckFret, midi: n.midi }));
+      const key = JSON.stringify(sounding);
+      if (key === lastNotes) return;
+      lastNotes = key;
+      post({ type: "tab_notes", notes: sounding });
+    }
+
+    // ---- Now / Next fingering diagrams ------------------------------------
+    const NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+    function svgEl(parent, name, attrs, text) {
+      const e = document.createElementNS("http://www.w3.org/2000/svg", name);
+      for (const k in attrs) e.setAttribute(k, attrs[k]);
+      if (text !== undefined) e.textContent = text;
+      parent.appendChild(e);
+    }
+
+    function drawFingering(id, beat) {
+      const svg = $(id);
+      const notes = beatNotes(beat);
+      const strings = beat ? beat.voice.bar.staff.tuning.length : 6;
+      const width = svg.width.baseVal.value, height = svg.height.baseVal.value;
+      const left = 34, right = width - 10, top = 12, bottom = height - 22;
+      const frets = notes.filter((n) => !n.dead && n.fret > 0).map((n) => n.fret);
+      const lowest = frets.length ? Math.min(...frets) : 1;
+      const highest = frets.length ? Math.max(...frets) : 1;
+      const base = highest <= 5 ? 1 : lowest;        // first fret shown
+      const span = Math.max(5, highest - base + 1);  // number of frets shown
+      const fretWidth = (right - left) / span;
+      const x = (fret) => left + (fret - base + 0.5) * fretWidth;
+      const y = (string) => top + (string - 1) * (bottom - top) / (strings - 1);
+
+      svg.replaceChildren();
+      svgEl(svg, "rect", { x: 0, y: 0, width: width, height: height, rx: 6, fill: "#1b1f29" });
+      if (base === 1) {
+        svgEl(svg, "rect", { x: left - 3, y: top - 2, width: 4, height: bottom - top + 4, fill: "#e8e2d0" });
+      } else {
+        svgEl(svg, "text", { x: x(base), y: height - 6, "text-anchor": "middle", "font-size": 11, fill: "#eca83e" }, base + "fr");
+      }
+      for (let i = 0; i <= span; i++) {
+        const fx = left + i * fretWidth;
+        svgEl(svg, "line", { x1: fx, y1: top, x2: fx, y2: bottom, stroke: "#59606e" });
+      }
+      for (let s = 1; s <= strings; s++) {
+        svgEl(svg, "line", { x1: left, y1: y(s), x2: right, y2: y(s), stroke: "#c9c3b4", "stroke-width": 0.8 + (s - 1) * 0.3 });
+      }
+      for (const n of notes) {
+        if (n.dead) {
+          svgEl(svg, "text", { x: left - 18, y: y(n.string) + 4, "text-anchor": "middle", "font-size": 13, "font-weight": 700, fill: "#ee5252" }, "×");
+        } else if (n.fret === 0) {
+          svgEl(svg, "circle", { cx: left - 18, cy: y(n.string), r: 5.5, fill: "none", stroke: "#4cc2e8", "stroke-width": 2 });
+        } else {
+          svgEl(svg, "circle", { cx: x(n.fret), cy: y(n.string), r: 8.5, fill: "#eca83e" });
+          svgEl(svg, "text", { x: x(n.fret), y: y(n.string) + 4, "text-anchor": "middle", "font-size": 11, "font-weight": 700, fill: "#1b1f29" }, n.fret);
+        }
+      }
+      $(id + "-label").textContent = notes.filter((n) => !n.dead)
+        .map((n) => n.midi).sort((a, b) => a - b)
+        .map((m) => NAMES[m % 12] + (Math.floor(m / 12) - 1)).join(" ");
+    }
+
+    function showBeat(beat) {
+      drawFingering("now", beat);
+      drawFingering("next", nextNoteBeat(beat));
+      $("position").textContent = "Bar " + (beat.voice.bar.index + 1) + " / " + api.score.masterBars.length;
+    }
+
+    // Before playback: the first notes to get ready for, nothing "now".
+    function showStart() {
+      const first = selectedTrack().staves[0].bars[0].voices[0].beats[0];
+      drawFingering("now", null);
+      drawFingering("next", first.isRest ? nextNoteBeat(first) : first);
+      $("position").textContent = "Bar 1 / " + api.score.masterBars.length;
+      postNotes([]);
+    }
+
+    // ---- Tracks -----------------------------------------------------------
+    // Drums and other unfretted tracks are heard but cannot be shown as a tab.
+    function frettedTracks(score) {
+      return score.tracks.filter(({ staves: [staff] }) => !staff.isPercussion && staff.tuning.length > 1);
+    }
+
+    function selectedTrack() {
+      return api.score.tracks[Number($("track").value)];
+    }
+
+    function fillTracks(score) {
+      const fretted = frettedTracks(score);
+      $("track").replaceChildren(...fretted.map((track) =>
+        new Option(track.name || "Track " + (track.index + 1), String(track.index))));
+      $("track-wrap").hidden = fretted.length < 2;
+      $("solo").hidden = score.tracks.length < 2;
+    }
+
+    function showSelectedTrack() {
+      api.renderTracks([selectedTrack()]);
+      applySolo();
+      showStart();
+      postLoaded();
+    }
+
+    function applySolo() {
+      const on = $("solo").classList.contains("on");
+      api.changeTrackSolo(api.score.tracks, false);
+      if (on && api.score.tracks.length > 1) api.changeTrackSolo([selectedTrack()], true);
+    }
+
+    function applyVolume() {
+      api.changeTrackVolume(api.score.tracks, Number($("volume").value) / 100);
+    }
+
+    function postLoaded() {
+      post({
+        type: "tab_loaded",
+        title: api.score.title,
+        bars: api.score.masterBars.length,
+        tuning: selectedTrack().staves[0].tuning,
+        capo: selectedTrack().staves[0].capo
+      });
+    }
+
+    // ---- alphaTab ---------------------------------------------------------
+    function createApi() {
+      const url = (path) => new URL(path, location.href).href;
+      api = new alphaTab.AlphaTabApi($("score"), {
+        core: {
+          // WebView2 does not route worker / worklet requests through the app's custom
+          // protocol, so everything runs on the page itself.
+          useWorkers: false,
+          engine: "svg",
+          scriptFile: url("/alphatab/alphaTab.min.js"),
+          fontDirectory: url("/alphatab/font/")
+        },
+        display: { staveProfile: "Tab" },
+        notation: { rhythmMode: "ShowWithBars" },
+        player: {
+          playerMode: "EnabledSynthesizer",
+          outputMode: "WebAudioScriptProcessor",
+          soundFont: url("/alphatab/soundfont/sonivox.sf3"),
+          scrollElement: $("scroll")
+        }
+      });
+      api.metronomeVolume = 0;
+      api.countInVolume = 0;
+      api.scoreLoaded.on((score) => {
+        const fretted = frettedTracks(score);
+        if (!fretted.length) return fail("It has no track for a fretted instrument.");
+        loaded = true;
+        showMessage(null);
+        fillTracks(score);
+        applyVolume();
+        updateTransport();
+        // alphaTab shows the first track by itself.
+        if (fretted[0].index !== 0) return showSelectedTrack();
+        applySolo();
+        showStart();
+        postLoaded();
+      });
+      api.playerReady.on(() => { playerReady = true; updateTransport(); });
+      api.playerStateChanged.on((e) => {
+        const playing = e.state === alphaTab.synth.PlayerState.Playing;
+        $("play").textContent = playing ? "❚❚ Pause" : "▶ Play";
+        post({ type: "tab_state", playing: playing });
+        if (e.stopped && loaded) showStart();
+      });
+      api.playedBeatChanged.on((beat) => { showBeat(beat); postNotes(beatNotes(beat)); });
+      api.error.on((e) => fail(describeError(e)));
+    }
+
+    // ---- Controls ---------------------------------------------------------
+    function onClick(id, handler) {
+      $(id).addEventListener("click", () => {
+        $(id).blur();  // keep Space for play / pause
+        handler($(id));
+      });
+    }
+    onClick("play", () => api.playPause());
+    onClick("stop", () => api.stop());
+    onClick("solo", (button) => { button.classList.toggle("on"); if (loaded) applySolo(); });
+    onClick("metronome", (button) => { if (api) api.metronomeVolume = button.classList.toggle("on") ? 1 : 0; });
+    onClick("count-in", (button) => { if (api) api.countInVolume = button.classList.toggle("on") ? 1 : 0; });
+    onClick("loop", (button) => { if (api) api.isLooping = button.classList.toggle("on"); });
+    $("track").addEventListener("change", () => {
+      $("track").blur();
+      showSelectedTrack();
+    });
+    $("speed").addEventListener("input", () => {
+      $("speed-value").textContent = $("speed").value + "%";
+      if (api) api.playbackSpeed = Number($("speed").value) / 100;
+    });
+    $("volume").addEventListener("input", () => { if (loaded) applyVolume(); });
+    document.addEventListener("keydown", (e) => {
+      if (e.code !== "Space" || e.target === $("track") || $("play").disabled) return;
+      e.preventDefault();
+      api.playPause();
+    });
+
+    // ---- Called by Amp-rs -------------------------------------------------
+    window.ampTab = {
+      load: function (tex, name) {
+        if (typeof alphaTab === "undefined") return fail("alphaTab failed to load.");
+        if (!api) createApi();
+        unload();
+        failed = false;
+        $("name").textContent = name;
+        api.tex(tex);
+      },
+      clear: function () {
+        unload();
+        showMessage(EMPTY_MESSAGE);
+      },
+      stop: function () { if (api) api.stop(); }
+    };
+    post({ type: "page_ready" });
+  })();
+  </script>
+</body>
+</html>

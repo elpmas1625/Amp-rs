@@ -87,6 +87,8 @@ pub struct UiConfig {
     pub show_optional_fx: bool,
     pub show_youtube_panel: bool,
     pub show_recorder_panel: bool,
+    /// Tab reopened together with the Tab Player window.
+    pub last_tab_path: Option<PathBuf>,
 }
 
 /// Persisted Recorder, Playback & Metronome preferences.
@@ -317,6 +319,7 @@ mod tests {
         orig.ui.show_optional_fx = true;
         orig.ui.show_youtube_panel = true;
         orig.ui.show_recorder_panel = true;
+        orig.ui.last_tab_path = Some(PathBuf::from("C:/tabs/song.atex"));
         orig.recorder.bpm = 135.0;
         orig.recorder.time_signature = TimeSignature::THREE_FOUR;
         orig.recorder.count_in_bars = 2;
@@ -355,6 +358,7 @@ mod tests {
         assert_eq!(parsed.ui.tuner_tuning, TuningPreset::Standard);
         assert_eq!(parsed.ui.tuner_capo, 0);
         assert!(!parsed.ui.show_optional_fx);
+        assert_eq!(parsed.ui.last_tab_path, None);
     }
 
     #[test]
