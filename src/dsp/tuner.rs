@@ -20,7 +20,8 @@ pub struct TunerReading {
     pub confidence: f32,
 }
 
-const NOTE_NAMES: [&str; 12] = [
+/// Pitch-class names (sharps), index 0 = C.
+pub const NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
 

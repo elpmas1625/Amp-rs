@@ -54,7 +54,7 @@ Windows 環境（**YAMAHA AG03 / AG03MK2 / AG06 / AG06MK2** 等の ASIO オー�
 | **🔊 Cabinet IR Convolution** | UPOLS 方式による低遅延モノラル `.wav` キャビネット IR 畳み込み（個別バイパス対応） |
 | **🎛️ Pre-Amp Pedals (×3)** | アンプ前段に最大 3 スロットのペダル用 `.nam` / `.namb` を直列接続（ON/OFF、Level dB、Dry/Wet Mix、順序入替、フォルダ指定ワンクリックライブラリ） |
 | **🎚️ Built-in DSP Effects** | **Noise Gate**（アンプ前段・ヒステリシス/ホールド付）、**3-Band Tone Stack EQ**（`f64` Biquad: 120 Hz / 800 Hz / 3.2 kHz）、**Delay**（フィードバック LPF 付）＆ **Freeverb Reverb**（キャビネット後段） |
-| **🎵 Chromatic Tuner & Presets** | YIN ピッチ検出＋セント針メーターのクロマチックチューナー、`.json` プリセット保存/読込、終了時オートセーブ＆起動時自動復元 |
+| **🎵 Chromatic Tuner & Presets** | YIN ピッチ検出＋セント針メーターのクロマチックチューナー（弾いた単音・コード名と押弦位置を指板上に示す **Fretboard** 表示に切替可能）、`.json` プリセット保存/読込、終了時オートセーブ＆起動時自動復元 |
 | **📺 YouTube Practice Player** | Windows WebView2 上の **公式 YouTube IFrame Player API** を別ウィンドウで可視表示。URL / 動画 ID 読込、再生速度変更（`0.5x`〜`1.5x`）、A-B 区間リピート、履歴・ブックマーク保存に対応（音声キャプチャ・ダウンロード非実施） |
 | **🎙️ Guitar Recorder & Metronome** | ギター DSP 出力のみを SPSC リングバッファ経由で `.wav` 録音（YouTube 音声・メトロノーム・再生トラック音は非混入）。サンプルカウンタ駆動のジッターレスメトロノーム（BPM・拍子・カウントイン・録音時 BPM の再生自動同期）、重ね弾きモニター、YouTube 同期スタート＆オフセット調整に対応 |
 | **🛡️ Lock-Free & Safety** | オーディオコールバック内のヒープ確保・ロックを排除。SPSC ホットスワップ（64-sample フェードイン）＋ NaN/Inf 遮断 & $C^1$ ソフトリミッターで聴覚と機材を保護 |

@@ -35,6 +35,7 @@ pub const THIRD_PARTY_NOTICES: &str = "\
 - wry / tao: MIT OR Apache-2.0
 - rfd: MIT
 - ringbuf: MIT OR Apache-2.0
+- rustfft: MIT OR Apache-2.0
 - serde / serde_json: MIT OR Apache-2.0
 - anyhow / atomic_float / tracing / tracing-subscriber: MIT OR Apache-2.0";
 

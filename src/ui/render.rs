@@ -6,6 +6,7 @@ use eframe::egui::{
 };
 
 use crate::audio::asio_host::OutputMode;
+use crate::config::TunerView;
 use crate::dsp::processor::MAX_PEDAL_SLOTS;
 use crate::license::{
     APP_DESCRIPTION, APP_LICENSE_ID, APP_NAME, APP_REPOSITORY, APP_VERSION, GPL_V3_TEXT,
@@ -2063,20 +2064,27 @@ impl AmpApp {
         sub_card(ui, border, 1.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(section_title("CHROMATIC TUNER (A4 = 440 Hz)"));
-                ui.label(
-                    RichText::new("E2 · A2 · D3 · G3 · B3 · E4")
-                        .size(11.0)
-                        .color(Palette::TEXT_MUTED)
-                        .monospace(),
-                );
+                if self.tuner_view == TunerView::Needle {
+                    ui.label(
+                        RichText::new("E2 · A2 · D3 · G3 · B3 · E4")
+                            .size(11.0)
+                            .color(Palette::TEXT_MUTED)
+                            .monospace(),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if power_toggle(ui, &mut self.show_tuner, "ON", "OFF", Palette::LED_GREEN) {
                         self.state.set_tuner_enabled(self.show_tuner);
                         if !self.show_tuner {
-                            self.tuner.clear();
-                            self.tuner_reading = None;
+                            self.clear_tuner();
                         }
                     }
+                    let mut view = self.tuner_view;
+                    ui.selectable_value(&mut view, TunerView::Fretboard, "Fretboard")
+                        .on_hover_text("Show the note or chord you play on a fretboard");
+                    ui.selectable_value(&mut view, TunerView::Needle, "Needle")
+                        .on_hover_text("Tune one string at a time");
+                    self.set_tuner_view(view);
                 });
             });
 
@@ -2091,6 +2099,11 @@ impl AmpApp {
                     .size(12.0)
                     .color(Palette::TEXT_MUTED),
                 );
+                return;
+            }
+
+            if self.tuner_view == TunerView::Fretboard {
+                self.render_tuner_fretboard(ui);
                 return;
             }
 

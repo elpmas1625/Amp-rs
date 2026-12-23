@@ -11,9 +11,11 @@ use crate::audio::asio_host::{
     AsioConfig, AsioHost, OutputMode, list_asio_devices, list_wasapi_output_devices,
 };
 use crate::config::{
-    APP_CONFIG_VERSION, AppConfig, AudioIoConfig, RecorderConfig, UiConfig, YoutubeConfig,
+    APP_CONFIG_VERSION, AppConfig, AudioIoConfig, RecorderConfig, TunerView, UiConfig,
+    YoutubeConfig,
 };
 use crate::dsp::effects::{DelayParams, EqParams, NoiseGateParams, ReverbParams};
+use crate::dsp::note_detector::{NoteDetector, TuningPreset};
 use crate::dsp::processor::{
     CabIrSummary, CabStage, MAX_PEDAL_SLOTS, NamModelSummary, NamStage, PedalSlotParams,
     PedalStage, ProcessorConfig, build_cab_stage, build_nam_stage, build_pedal_stage,
@@ -207,6 +209,10 @@ pub struct AmpApp {
     pub(super) tuner_reading: Option<TunerReading>,
     last_tuner_detect: Instant,
     last_tuner_reading_time: Option<Instant>,
+    /// Needle or fretboard; only the analyzer of the active view runs.
+    pub(super) tuner_view: TunerView,
+    pub(super) tuner_tuning: TuningPreset,
+    pub(super) note_detector: NoteDetector,
 
     // Phase 4 Preset state
     pub(super) active_preset_name: Option<String>,
@@ -437,6 +443,9 @@ impl AmpApp {
             tuner_reading: None,
             last_tuner_detect: now,
             last_tuner_reading_time: None,
+            tuner_view: launch.ui.tuner_view,
+            tuner_tuning: launch.ui.tuner_tuning,
+            note_detector: NoteDetector::new(),
             active_preset_name: launch.initial_preset_name,
             preset_status: None,
             pedals,
@@ -561,6 +570,8 @@ impl AmpApp {
             ui: UiConfig {
                 window_size: self.window_size,
                 show_tuner: self.show_tuner,
+                tuner_view: self.tuner_view,
+                tuner_tuning: self.tuner_tuning,
                 show_io_settings: self.show_io_settings,
                 show_pedal_library: Some(self.show_pedal_library),
                 show_optional_fx: self.show_optional_fx,
@@ -646,10 +657,11 @@ impl AmpApp {
         self.rescan_pedal_folder();
         self.show_pedal_library = !self.pedal_library.is_empty();
         self.show_tuner = false;
+        self.tuner_view = TunerView::default();
+        self.tuner_tuning = TuningPreset::default();
         self.show_optional_fx = false;
         self.state.set_tuner_enabled(false);
-        self.tuner.clear();
-        self.tuner_reading = None;
+        self.clear_tuner();
         self.startup_warnings.clear();
         self.preset_status = Some("Settings reset to defaults".to_string());
         self.save_app_config_now();
@@ -904,6 +916,7 @@ impl AmpApp {
         self.output_meter.reset();
         self.recording_meter.reset();
         self.playback_meter.reset();
+        self.clear_tuner();
     }
 
     pub(super) fn start_audio_engine(&mut self) {
@@ -1361,6 +1374,20 @@ impl AmpApp {
         }
     }
 
+    /// Forgets buffered input and the shown reading of both tuner views.
+    pub(super) fn clear_tuner(&mut self) {
+        self.tuner.clear();
+        self.tuner_reading = None;
+        self.note_detector.clear();
+    }
+
+    pub(super) fn set_tuner_view(&mut self, view: TunerView) {
+        if view != self.tuner_view {
+            self.tuner_view = view;
+            self.clear_tuner();
+        }
+    }
+
     fn update_tuner(&mut self) {
         if !self.show_tuner {
             return;
@@ -1378,12 +1405,20 @@ impl AmpApp {
                 if n == 0 {
                     break;
                 }
-                self.tuner.push_samples(&self.tuner_scratch[..n]);
+                let samples = &self.tuner_scratch[..n];
+                match self.tuner_view {
+                    TunerView::Needle => self.tuner.push_samples(samples),
+                    TunerView::Fretboard => self.note_detector.push_samples(samples),
+                }
             }
         }
 
         if now.duration_since(self.last_tuner_detect) >= Duration::from_millis(45) {
             self.last_tuner_detect = now;
+            if self.tuner_view == TunerView::Fretboard {
+                self.note_detector.analyze(sr);
+                return;
+            }
             if let Some(reading) = self.tuner.detect(sr) {
                 self.tuner_reading = Some(reading);
                 self.last_tuner_reading_time = Some(now);

@@ -109,6 +109,7 @@ AG03 / AG06 本体のヘッドホン端子からモニターする場合、本�
 - **Gate & EQ**: ハイゲイン時のノイズを抑える **Noise Gate** と、**3-Band Tone Stack EQ**（Bass / Mid / Treble）
 - **Delay & Reverb**: キャビネット後段の **Delay** & **Reverb (Freeverb)**
 - **Tuner**: セント針メーター付きの **Chromatic Tuner (A4 = 440 Hz)**
+  - **`Fretboard`** に切り替えると、弾いた単音またはコード（メジャー / マイナー / パワーコード）の名前と、その音が出る押弦位置を指板上に表示します。`Tuning` は Standard / 半音下げ / Drop D / 全音下げ / Drop C から選択できます（コード名は推定です）。
 - **自動保存 & プリセット**:
   - 現在のデバイス設定・音色・画面レイアウトは終了時に `%APPDATA%\Amp-rs\config.json` へ**自動保存**され、次回起動時に自動復元されます。
   - 音色を複数使い分けたい場合は、画面右上の **`Save Preset`** / **`Load Preset`** で `.json` プリセットとして保存・読み込みできます。
