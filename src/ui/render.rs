@@ -6,6 +6,7 @@ use eframe::egui::{
 };
 
 use crate::audio::asio_host::OutputMode;
+use crate::config::TunerView;
 use crate::dsp::processor::MAX_PEDAL_SLOTS;
 use crate::license::{
     APP_DESCRIPTION, APP_LICENSE_ID, APP_NAME, APP_REPOSITORY, APP_VERSION, GPL_V3_TEXT,
@@ -54,7 +55,7 @@ impl AmpApp {
         count
     }
 
-    fn open_optional_tab(&mut self, tab: OptionalTab) {
+    pub(super) fn open_optional_tab(&mut self, tab: OptionalTab) {
         self.show_optional_fx = true;
         self.optional_tab = tab;
         if tab == OptionalTab::Tuner && !self.show_tuner {
@@ -1148,7 +1149,7 @@ impl AmpApp {
                     .on_hover_text(if self.show_optional_fx {
                         "Collapse Optional FX & Tools"
                     } else {
-                        "Expand Optional FX & Tools (Pedals, Gate, EQ, Delay, Reverb, Tuner)"
+                        "Expand Optional FX & Tools (Pedals, Gate, EQ, Delay, Reverb, Tuner, Tab Player)"
                     })
                     .clicked()
                 {
@@ -1170,6 +1171,18 @@ impl AmpApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !self.show_optional_fx {
                         // Collapsed quick-status LED chips (click any chip to jump right in)
+                        if status_chip(
+                            ui,
+                            "Tab Player",
+                            Palette::LED_GREEN,
+                            self.tab.window_open,
+                            false,
+                        )
+                        .on_hover_text("Open Tab Player")
+                        .clicked()
+                        {
+                            self.open_optional_tab(OptionalTab::TabPlayer);
+                        }
                         if status_chip(ui, "Tuner", Palette::LED_GREEN, self.show_tuner, false)
                             .on_hover_text("Open Chromatic Tuner")
                             .clicked()
@@ -1229,6 +1242,17 @@ impl AmpApp {
                         .clicked()
                         {
                             self.optional_tab = OptionalTab::All;
+                        }
+                        if status_chip(
+                            ui,
+                            "Tab Player",
+                            Palette::LED_GREEN,
+                            self.tab.window_open,
+                            self.optional_tab == OptionalTab::TabPlayer,
+                        )
+                        .clicked()
+                        {
+                            self.optional_tab = OptionalTab::TabPlayer;
                         }
                         if status_chip(
                             ui,
@@ -1296,6 +1320,7 @@ impl AmpApp {
                 OptionalTab::GateEq => self.render_gate_and_eq_module(ui),
                 OptionalTab::Spatial => self.render_spatial_effects_module(ui),
                 OptionalTab::Tuner => self.render_tuner_module(ui),
+                OptionalTab::TabPlayer => self.render_tab_player_module(ui),
                 OptionalTab::All => {
                     self.render_pedalboard_module(ui);
                     ui.add_space(10.0);
@@ -1304,6 +1329,8 @@ impl AmpApp {
                     self.render_spatial_effects_module(ui);
                     ui.add_space(10.0);
                     self.render_tuner_module(ui);
+                    ui.add_space(10.0);
+                    self.render_tab_player_module(ui);
                 }
             }
         });
@@ -2063,20 +2090,27 @@ impl AmpApp {
         sub_card(ui, border, 1.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(section_title("CHROMATIC TUNER (A4 = 440 Hz)"));
-                ui.label(
-                    RichText::new("E2 · A2 · D3 · G3 · B3 · E4")
-                        .size(11.0)
-                        .color(Palette::TEXT_MUTED)
-                        .monospace(),
-                );
+                if self.tuner_view == TunerView::Needle {
+                    ui.label(
+                        RichText::new("E2 · A2 · D3 · G3 · B3 · E4")
+                            .size(11.0)
+                            .color(Palette::TEXT_MUTED)
+                            .monospace(),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if power_toggle(ui, &mut self.show_tuner, "ON", "OFF", Palette::LED_GREEN) {
                         self.state.set_tuner_enabled(self.show_tuner);
                         if !self.show_tuner {
-                            self.tuner.clear();
-                            self.tuner_reading = None;
+                            self.clear_tuner();
                         }
                     }
+                    let mut view = self.tuner_view;
+                    ui.selectable_value(&mut view, TunerView::Fretboard, "Fretboard")
+                        .on_hover_text("Show the note or chord you play on a fretboard");
+                    ui.selectable_value(&mut view, TunerView::Needle, "Needle")
+                        .on_hover_text("Tune one string at a time");
+                    self.set_tuner_view(view);
                 });
             });
 
@@ -2091,6 +2125,11 @@ impl AmpApp {
                     .size(12.0)
                     .color(Palette::TEXT_MUTED),
                 );
+                return;
+            }
+
+            if self.tuner_view == TunerView::Fretboard {
+                self.render_tuner_fretboard(ui);
                 return;
             }
 

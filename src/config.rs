@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::asio_host::{
     AsioConfig, DEFAULT_ASIO_DEVICE_HINT, DEFAULT_INPUT_CHANNEL_INDEX, OutputMode,
 };
+use crate::dsp::note_detector::TuningPreset;
 use crate::dsp::processor::DEFAULT_IR_PARTITION_SIZE;
 use crate::preset::Preset;
 use crate::recorder::TimeSignature;
@@ -59,17 +60,35 @@ impl From<&AudioIoConfig> for AsioConfig {
     }
 }
 
+/// How the tuner card shows the detected pitch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunerView {
+    /// Note name and cent needle for one string.
+    #[default]
+    Needle,
+    /// Note or chord name with its positions on the fretboard.
+    Fretboard,
+}
+
 /// Persisted UI layout and panel state.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     pub window_size: Option<[f32; 2]>,
     pub show_tuner: bool,
+    pub tuner_view: TunerView,
+    /// Tuning used to place detected pitches on the fretboard.
+    pub tuner_tuning: TuningPreset,
+    /// Fret of the capo (0 = none).
+    pub tuner_capo: u8,
     pub show_io_settings: bool,
     pub show_pedal_library: Option<bool>,
     pub show_optional_fx: bool,
     pub show_youtube_panel: bool,
     pub show_recorder_panel: bool,
+    /// Tab reopened together with the Tab Player window.
+    pub last_tab_path: Option<PathBuf>,
 }
 
 /// Persisted Recorder, Playback & Metronome preferences.
@@ -292,11 +311,15 @@ mod tests {
         orig.ir_normalize = true;
         orig.ui.window_size = Some([820.0, 900.0]);
         orig.ui.show_tuner = true;
+        orig.ui.tuner_view = TunerView::Fretboard;
+        orig.ui.tuner_tuning = TuningPreset::HalfStepDown;
+        orig.ui.tuner_capo = 3;
         orig.ui.show_io_settings = true;
         orig.ui.show_pedal_library = Some(false);
         orig.ui.show_optional_fx = true;
         orig.ui.show_youtube_panel = true;
         orig.ui.show_recorder_panel = true;
+        orig.ui.last_tab_path = Some(PathBuf::from("C:/tabs/song.atex"));
         orig.recorder.bpm = 135.0;
         orig.recorder.time_signature = TimeSignature::THREE_FOUR;
         orig.recorder.count_in_bars = 2;
@@ -331,7 +354,11 @@ mod tests {
         assert_eq!(parsed.tone.input_gain_db, 3.0);
         assert_eq!(parsed.ir_partition_size, DEFAULT_IR_PARTITION_SIZE);
         assert!(!parsed.ui.show_tuner);
+        assert_eq!(parsed.ui.tuner_view, TunerView::Needle);
+        assert_eq!(parsed.ui.tuner_tuning, TuningPreset::Standard);
+        assert_eq!(parsed.ui.tuner_capo, 0);
         assert!(!parsed.ui.show_optional_fx);
+        assert_eq!(parsed.ui.last_tab_path, None);
     }
 
     #[test]
