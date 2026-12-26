@@ -260,6 +260,20 @@
       if (on && api.score.tracks.length > 1) api.changeTrackSolo([selectedTrack()], true);
     }
 
+    // The volume is kept for the next start. Storage may be unavailable; then it is not.
+    const VOLUME_KEY = "ampTab.volume";
+
+    function restoreVolume() {
+      try {
+        const saved = localStorage.getItem(VOLUME_KEY);
+        if (saved !== null) $("volume").value = saved;
+      } catch (_) {}
+    }
+
+    function saveVolume() {
+      try { localStorage.setItem(VOLUME_KEY, $("volume").value); } catch (_) {}
+    }
+
     function applyVolume() {
       api.changeTrackVolume(api.score.tracks, Number($("volume").value) / 100);
     }
@@ -303,7 +317,6 @@
         loaded = true;
         showMessage(null);
         fillTracks(score);
-        applyVolume();
         updateTransport();
         // alphaTab shows the first track by itself.
         if (fretted[0].index !== 0) return showSelectedTrack();
@@ -311,7 +324,12 @@
         showStart();
         postLoaded();
       });
-      api.playerReady.on(() => { playerReady = true; updateTransport(); });
+      api.playerReady.on(() => {
+        playerReady = true;
+        updateTransport();
+        // Every song starts with the synthesizer's channels at full volume.
+        if (loaded) applyVolume();
+      });
       api.playerStateChanged.on((e) => {
         const playing = e.state === alphaTab.synth.PlayerState.Playing;
         $("play").textContent = playing ? "❚❚ Pause" : "▶ Play";
@@ -344,6 +362,8 @@
       if (api) api.playbackSpeed = Number($("speed").value) / 100;
     });
     $("volume").addEventListener("input", () => { if (loaded) applyVolume(); });
+    $("volume").addEventListener("change", saveVolume);
+    restoreVolume();
     document.addEventListener("keydown", (e) => {
       if (e.code !== "Space" || e.target === $("track") || $("play").disabled) return;
       e.preventDefault();
