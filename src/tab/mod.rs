@@ -18,6 +18,8 @@ use anyhow::{Result, anyhow};
 use serde::Deserialize;
 use tracing::{error, info, warn};
 
+use crate::webview_loop::{WindowCommand, WindowProxy, build_event_loop};
+
 const TAB_PLAYER_HTML: &str = include_str!("../../resources/tab_player.html");
 // See resources/alphatab/README.md for versions and licenses.
 const ALPHATAB_JS: &[u8] = include_bytes!("../../resources/alphatab/alphaTab.min.js");
@@ -149,7 +151,7 @@ fn webview_user_data_dir() -> Option<PathBuf> {
 
 /// Handle to the lazily-spawned Tab Player window.
 pub struct TabWebViewHost {
-    proxy: tao::event_loop::EventLoopProxy<TabCommand>,
+    proxy: WindowProxy,
     event_rx: Receiver<TabEvent>,
     thread: Option<JoinHandle<()>>,
 }
@@ -158,8 +160,7 @@ impl TabWebViewHost {
     /// Spawns the window thread and waits for its initialization.
     pub fn spawn() -> Result<Self> {
         let (event_tx, event_rx) = mpsc::channel::<TabEvent>();
-        let (init_tx, init_rx) =
-            mpsc::sync_channel::<Result<tao::event_loop::EventLoopProxy<TabCommand>>>(1);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<WindowProxy>>(1);
 
         let thread = std::thread::Builder::new()
             .name("amp-rs-tab-webview".to_string())
@@ -178,7 +179,7 @@ impl TabWebViewHost {
     }
 
     pub fn send(&self, cmd: TabCommand) -> bool {
-        self.proxy.send_event(cmd).is_ok()
+        self.proxy.send_event(WindowCommand::Tab(cmd)).is_ok()
     }
 
     pub fn drain_events(&self) -> Vec<TabEvent> {
@@ -186,7 +187,7 @@ impl TabWebViewHost {
     }
 
     pub fn shutdown(&mut self) {
-        let _ = self.proxy.send_event(TabCommand::Shutdown);
+        self.send(TabCommand::Shutdown);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -199,23 +200,7 @@ impl Drop for TabWebViewHost {
     }
 }
 
-#[cfg(windows)]
-fn build_event_loop() -> tao::event_loop::EventLoop<TabCommand> {
-    use tao::platform::windows::EventLoopBuilderExtWindows;
-    tao::event_loop::EventLoopBuilder::<TabCommand>::with_user_event()
-        .with_any_thread(true)
-        .build()
-}
-
-#[cfg(not(windows))]
-fn build_event_loop() -> tao::event_loop::EventLoop<TabCommand> {
-    tao::event_loop::EventLoopBuilder::<TabCommand>::with_user_event().build()
-}
-
-fn run_tab_thread(
-    init_tx: mpsc::SyncSender<Result<tao::event_loop::EventLoopProxy<TabCommand>>>,
-    event_tx: Sender<TabEvent>,
-) {
+fn run_tab_thread(init_tx: mpsc::SyncSender<Result<WindowProxy>>, event_tx: Sender<TabEvent>) {
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::ControlFlow;
@@ -316,13 +301,15 @@ fn run_tab_thread(
                 window.set_visible(false);
                 let _ = event_tx.send(TabEvent::WindowClosed);
             }
-            Event::UserEvent(TabCommand::Show) => {
+            Event::UserEvent(WindowCommand::Tab(TabCommand::Show)) => {
                 window.set_visible(true);
                 window.set_focus();
                 let _ = event_tx.send(TabEvent::WindowOpened);
             }
-            Event::UserEvent(TabCommand::Shutdown) => *control_flow = ControlFlow::Exit,
-            Event::UserEvent(cmd) => {
+            Event::UserEvent(WindowCommand::Tab(TabCommand::Shutdown)) => {
+                *control_flow = ControlFlow::Exit
+            }
+            Event::UserEvent(WindowCommand::Tab(cmd)) => {
                 if let Some(js) = command_to_js(&cmd) {
                     evaluate(&js);
                 }
