@@ -9,6 +9,7 @@ mod recorder;
 mod state;
 mod tab;
 mod ui;
+mod webview_loop;
 mod youtube;
 
 use std::io::{self, BufRead};

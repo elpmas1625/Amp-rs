@@ -12,6 +12,7 @@ use anyhow::{Result, anyhow};
 use serde::Deserialize;
 use tracing::{error, info, warn};
 
+use crate::webview_loop::{WindowCommand, WindowProxy, build_event_loop};
 use crate::youtube::session::{
     DEFAULT_PLAYER_HEIGHT, DEFAULT_PLAYER_WIDTH, MIN_PLAYER_HEIGHT, MIN_PLAYER_WIDTH,
     PlayerLifecycleState,
@@ -439,7 +440,7 @@ fn command_to_js(cmd: &WebViewCommand) -> Option<String> {
 
 /// Handle to the lazily-spawned WebView2 YouTube Player sub-window.
 pub struct YoutubeWebViewHost {
-    proxy: tao::event_loop::EventLoopProxy<WebViewCommand>,
+    proxy: WindowProxy,
     event_rx: Receiver<WebViewEvent>,
     thread: Option<JoinHandle<()>>,
 }
@@ -448,8 +449,7 @@ impl YoutubeWebViewHost {
     /// Spawns the dedicated WebView2 sub-window thread and waits for initialization.
     pub fn spawn() -> Result<Self> {
         let (event_tx, event_rx) = mpsc::channel::<WebViewEvent>();
-        let (init_tx, init_rx) =
-            mpsc::sync_channel::<Result<tao::event_loop::EventLoopProxy<WebViewCommand>>>(1);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<WindowProxy>>(1);
 
         let thread = std::thread::Builder::new()
             .name("amp-rs-youtube-webview".to_string())
@@ -470,7 +470,7 @@ impl YoutubeWebViewHost {
     }
 
     pub fn send(&self, cmd: WebViewCommand) -> bool {
-        self.proxy.send_event(cmd).is_ok()
+        self.proxy.send_event(WindowCommand::Youtube(cmd)).is_ok()
     }
 
     pub fn drain_events(&self) -> Vec<WebViewEvent> {
@@ -482,7 +482,7 @@ impl YoutubeWebViewHost {
     }
 
     pub fn shutdown(&mut self) {
-        let _ = self.proxy.send_event(WebViewCommand::Shutdown);
+        self.send(WebViewCommand::Shutdown);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -495,26 +495,14 @@ impl Drop for YoutubeWebViewHost {
     }
 }
 
-#[cfg(windows)]
-fn build_event_loop() -> tao::event_loop::EventLoop<WebViewCommand> {
-    use tao::platform::windows::EventLoopBuilderExtWindows;
-    tao::event_loop::EventLoopBuilder::<WebViewCommand>::with_user_event()
-        .with_any_thread(true)
-        .build()
-}
-
-#[cfg(not(windows))]
-fn build_event_loop() -> tao::event_loop::EventLoop<WebViewCommand> {
-    tao::event_loop::EventLoopBuilder::<WebViewCommand>::with_user_event().build()
-}
-
 fn run_webview_thread(
-    init_tx: mpsc::SyncSender<Result<tao::event_loop::EventLoopProxy<WebViewCommand>>>,
+    init_tx: mpsc::SyncSender<Result<WindowProxy>>,
     event_tx: Sender<WebViewEvent>,
 ) {
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::ControlFlow;
+    use tao::platform::run_return::EventLoopExtRunReturn;
     #[cfg(windows)]
     use tao::platform::windows::WindowBuilderExtWindows;
     use tao::window::WindowBuilder;
@@ -523,7 +511,7 @@ fn run_webview_thread(
     use wry::{WebContext, WebViewBuilder};
 
     info!("Initializing YouTube Practice Player WebView2 thread");
-    let event_loop = build_event_loop();
+    let mut event_loop = build_event_loop();
     let proxy = event_loop.create_proxy();
 
     // Use a distinct Win32 window class name so tao does NOT collide with eframe/winit's
@@ -652,7 +640,9 @@ fn run_webview_thread(
     let mut webview_opt = Some(webview);
     let mut window_opt = Some(window);
 
-    event_loop.run(move |event, _, control_flow| {
+    // `run_return` instead of `run`: the latter ends the whole process on exit, which would
+    // skip the rest of the application's shutdown.
+    event_loop.run_return(|event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
@@ -669,7 +659,7 @@ fn run_webview_thread(
                 }
                 let _ = event_tx.send(WebViewEvent::WindowClosed);
             }
-            Event::UserEvent(cmd) => match cmd {
+            Event::UserEvent(WindowCommand::Youtube(cmd)) => match cmd {
                 WebViewCommand::Show => {
                     if let Some(ref win) = window_opt {
                         win.set_visible(true);
